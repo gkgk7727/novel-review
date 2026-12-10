@@ -1,0 +1,91 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>소설 검수실</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 100 100%22%3E%3Ctext y=%22.9em%22 font-size=%2290%22%3E📖%3C/text%3E%3C/svg%3E" />
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/orioncactus/pretendard@v1.3.9/dist/web/static/pretendard.min.css" />
+</head>
+<body>
+<div class="bg-orb orb1"></div><div class="bg-orb orb2"></div>
+
+<!-- 1) 입장 화면 -->
+<section id="login" class="view hidden">
+  <div class="glass login-card">
+    <div class="logo">📖 소설 검수실</div>
+    <p class="sub">함께 읽고, 고치고, 의견을 남기는 곳</p>
+    <label>내 이름<input id="loginName" maxlength="12" placeholder="예: 지희" /></label>
+    <label>입장 코드<input id="loginCode" type="password" placeholder="받은 입장 코드" /></label>
+    <div class="label">내 표시 색상</div>
+    <div id="colorPick" class="swatches"></div>
+    <button id="loginBtn" class="btn primary wide">입장하기</button>
+    <p id="loginErr" class="err"></p>
+  </div>
+</section>
+
+<!-- 2) 문서 목록 -->
+<section id="home" class="view hidden">
+  <header class="topbar glass">
+    <div class="logo">📖 소설 검수실</div>
+    <div class="grow"></div>
+    <div id="homeMe" class="me-chip"></div>
+    <button id="logoutBtn" class="btn ghost">나가기</button>
+  </header>
+  <main class="home-main">
+    <div id="dropZone" class="glass drop">
+      <div class="drop-title">원고 파일을 여기에 끌어다 놓거나</div>
+      <div class="drop-btns">
+        <button id="uploadBtn" class="btn primary">📄 파일 올리기 (MD · Word)</button>
+        <button id="newBtn" class="btn">✏️ 빈 문서 만들기</button>
+      </div>
+      <div class="hint">.md · .txt · .docx 파일을 올릴 수 있어요</div>
+      <input id="fileInput" type="file" accept=".md,.markdown,.txt,.docx" hidden />
+    </div>
+    <h2 class="sec-title">원고 목록</h2>
+    <div id="docList" class="doc-list"></div>
+  </main>
+</section>
+
+<!-- 3) 편집 화면 -->
+<section id="editorView" class="view hidden">
+  <header class="topbar glass">
+    <button id="backBtn" class="btn ghost">← 목록</button>
+    <div id="docTitle" class="doc-title"></div>
+    <div id="connDot" class="conn" title="연결 상태"></div>
+    <div class="grow"></div>
+    <div id="presence" class="presence"></div>
+    <button id="bookmarkBtn" class="btn">🔖 책갈피</button>
+    <button id="logBtn" class="btn">🗂 완료 기록</button>
+    <div class="menu-wrap">
+      <button id="exportBtn" class="btn">⬇ 내려받기</button>
+      <div id="exportMenu" class="menu glass hidden">
+        <button data-export="md">MD 파일 (.md)</button>
+        <button data-export="doc">워드 파일 (.doc)</button>
+      </div>
+    </div>
+    <button id="panelToggle" class="btn only-mobile">💬 <span id="openCountM">0</span></button>
+  </header>
+
+  <div id="toolbar" class="toolbar glass"></div>
+
+  <div class="workspace">
+    <div class="paper-scroll"><div class="paper"><div id="editor"></div></div></div>
+    <aside id="panel" class="panel glass">
+      <div class="panel-head">
+        <span>💬 열린 댓글 <b id="openCount">0</b></span>
+        <span class="hint">글을 드래그하고 <kbd>Ctrl</kbd>+<kbd>Enter</kbd></span>
+      </div>
+      <div id="composer"></div>
+      <div id="commentList" class="comment-list"></div>
+    </aside>
+  </div>
+  <div id="statusBar" class="statusbar"></div>
+</section>
+
+<div id="modal" class="modal hidden"><div class="modal-box glass"></div></div>
+<div id="toast" class="toast hidden"></div>
+<footer class="maker">만든이: 김지희 | tpghk87@gmail.com</footer>
+<script type="module" src="./main.js"></script>
+</body>
+</html>

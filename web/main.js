@@ -1,0 +1,945 @@
+// 소설 검수실 - 화면(브라우저) 쪽 코드
+import "./style.css";
+import * as Y from "yjs";
+import YProvider from "y-partyserver/provider";
+import { Editor, Mark, Extension } from "@tiptap/core";
+import StarterKit from "@tiptap/starter-kit";
+import Collaboration from "@tiptap/extension-collaboration";
+import CollaborationCaret from "@tiptap/extension-collaboration-caret";
+import { TextStyle, Color, BackgroundColor, FontSize } from "@tiptap/extension-text-style";
+import TextAlign from "@tiptap/extension-text-align";
+import { ySyncPluginKey, absolutePositionToRelativePosition, relativePositionToAbsolutePosition } from "@tiptap/y-tiptap";
+import { Plugin, PluginKey } from "@tiptap/pm/state";
+import { Decoration, DecorationSet } from "@tiptap/pm/view";
+import { marked } from "marked";
+import TurndownService from "turndown";
+
+const $ = (s) => document.querySelector(s);
+const PARTY = "novel-doc";
+const PROTO = location.protocol === "https:" ? "wss" : "ws";
+const USER_COLORS = ["#7c9cff", "#b18cff", "#ff7ab6", "#3fd0c9", "#ffb547", "#6fdc8c"];
+const TEXT_COLORS = ["#111111", "#5f6368", "#d93025", "#e8710a", "#c99700", "#188038", "#1a73e8", "#7b1fa2", "#c2185b", "#ffffff"];
+const BG_COLORS = ["#fff59d", "#ffd6a5", "#ffc9c9", "#c8f7c5", "#c5e4ff", "#e3d4ff", "#f1f3f4", "#ffe0f0"];
+
+let me = JSON.parse(localStorage.getItem("nr_me") || "null");
+let indexDoc, indexProvider, docsArr;
+let cur = null; // 열려 있는 문서 { id, ydoc, provider, editor, comments }
+let pendingImport = null; // { id, html }
+let activeComment = null;
+
+/* ───────── 공통 도구 ───────── */
+const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+const uid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
+const fmt = (t) => {
+  if (!t) return "";
+  const d = new Date(t);
+  const p = (n) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}.${p(d.getMonth() + 1)}.${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
+};
+function toast(msg) {
+  const t = $("#toast");
+  t.textContent = msg;
+  t.classList.remove("hidden");
+  clearTimeout(toast._t);
+  toast._t = setTimeout(() => t.classList.add("hidden"), 2200);
+}
+function showView(id) {
+  document.querySelectorAll(".view").forEach((v) => v.classList.add("hidden"));
+  $("#" + id).classList.remove("hidden");
+}
+function modal({ title, html = "", buttons = [] }) {
+  return new Promise((resolve) => {
+    const m = $("#modal");
+    const box = m.querySelector(".modal-box");
+    box.innerHTML = `<div class="modal-title">${esc(title)}</div><div class="modal-body">${html}</div><div class="modal-btns"></div>`;
+    const btns = box.querySelector(".modal-btns");
+    const close = (v) => { m.classList.add("hidden"); resolve(v); };
+    buttons.forEach((b) => {
+      const el = document.createElement("button");
+      el.className = "btn " + (b.cls || "");
+      el.textContent = b.label;
+      el.onclick = () => close(b.value ? b.value(box) : b.ret);
+      btns.appendChild(el);
+    });
+    m.onclick = (e) => { if (e.target === m) close(undefined); };
+    m.classList.remove("hidden");
+    const inp = box.querySelector("input");
+    if (inp) { inp.focus(); inp.select(); inp.onkeydown = (e) => { if (e.key === "Enter") btns.lastChild.click(); }; }
+  });
+}
+const askText = (title, value = "") =>
+  modal({
+    title,
+    html: `<input class="modal-input" value="${esc(value)}" />`,
+    buttons: [{ label: "취소", ret: null }, { label: "확인", cls: "primary", value: (b) => b.querySelector("input").value.trim() }],
+  });
+const confirmBox = (title, msg, okLabel = "확인") =>
+  modal({ title, html: `<p>${msg}</p>`, buttons: [{ label: "취소", ret: false }, { label: okLabel, cls: "danger", ret: true }] });
+
+/* ───────── 1) 입장 ───────── */
+function initLogin() {
+  let color = me?.color || USER_COLORS[0];
+  const pick = $("#colorPick");
+  pick.innerHTML = USER_COLORS.map((c) => `<button class="sw ${c === color ? "on" : ""}" data-c="${c}" style="background:${c}"></button>`).join("");
+  pick.onclick = (e) => {
+    const c = e.target.dataset.c;
+    if (!c) return;
+    color = c;
+    pick.querySelectorAll(".sw").forEach((s) => s.classList.toggle("on", s.dataset.c === c));
+  };
+  $("#loginName").value = me?.name || "";
+  const go = async () => {
+    const name = $("#loginName").value.trim();
+    const code = $("#loginCode").value.trim();
+    if (!name) return ($("#loginErr").textContent = "이름을 적어 주세요.");
+    try {
+      const r = await fetch("/api/check?code=" + encodeURIComponent(code)).then((r) => r.json());
+      if (!r.ok) return ($("#loginErr").textContent = "입장 코드가 맞지 않아요.");
+    } catch {
+      return ($("#loginErr").textContent = "서버에 연결하지 못했어요. 인터넷을 확인해 주세요.");
+    }
+    me = { name, code, color };
+    localStorage.setItem("nr_me", JSON.stringify(me));
+    $("#loginErr").textContent = "";
+    start();
+  };
+  $("#loginBtn").onclick = go;
+  $("#loginCode").onkeydown = (e) => { if (e.key === "Enter") go(); };
+  $("#loginName").onkeydown = (e) => { if (e.key === "Enter") $("#loginCode").focus(); };
+  showView("login");
+}
+
+function start() {
+  connectIndex();
+  window.onhashchange = route;
+  route();
+}
+
+function route() {
+  const m = location.hash.match(/^#\/doc\/([\w-]+)/);
+  if (m) openDoc(m[1]);
+  else { closeDoc(); renderHome(); showView("home"); }
+}
+
+/* ───────── 2) 문서 목록 ───────── */
+function connectIndex() {
+  if (indexProvider) return;
+  indexDoc = new Y.Doc();
+  indexProvider = new YProvider(location.host, "doc-index", indexDoc, { party: PARTY, protocol: PROTO, params: { code: me.code } });
+  docsArr = indexDoc.getArray("docs");
+  docsArr.observe(() => { renderHome(); if (cur) $("#docTitle").textContent = docInfo(cur.id)?.title || "원고"; });
+  indexProvider.on("connection-close", (e) => { if (e?.code === 1006 || e?.code === 1008) checkCodeStillValid(); });
+}
+async function checkCodeStillValid() {
+  try {
+    const r = await fetch("/api/check?code=" + encodeURIComponent(me.code)).then((r) => r.json());
+    if (!r.ok) { localStorage.removeItem("nr_me"); location.hash = ""; location.reload(); }
+  } catch {}
+}
+const docInfo = (id) => docsArr?.toArray().find((d) => d.id === id);
+
+function renderHome() {
+  if (!me) return;
+  $("#homeMe").innerHTML = `<i style="background:${me.color}"></i>${esc(me.name)}`;
+  const list = (docsArr?.toArray() || []).slice().sort((a, b) => b.createdAt - a.createdAt);
+  $("#docList").innerHTML = list.length
+    ? list.map((d) => `
+      <div class="doc-card glass" data-id="${d.id}">
+        <div class="doc-icon">${d.type === "docx" ? "📘" : d.type === "md" ? "📝" : "📄"}</div>
+        <div class="doc-meta"><div class="doc-name">${esc(d.title)}</div>
+        <div class="doc-sub">${esc(d.createdBy)} · ${fmt(d.createdAt)}</div></div>
+        <button class="btn ghost sm" data-act="rename">이름 바꾸기</button>
+        <button class="btn ghost sm" data-act="del">목록에서 삭제</button>
+      </div>`).join("")
+    : `<div class="empty">아직 올린 원고가 없어요. 위에서 파일을 올려 보세요.</div>`;
+}
+$("#docList").onclick = async (e) => {
+  const card = e.target.closest(".doc-card");
+  if (!card) return;
+  const id = card.dataset.id;
+  const act = e.target.dataset.act;
+  const i = docsArr.toArray().findIndex((d) => d.id === id);
+  if (act === "rename") {
+    const t = await askText("원고 이름 바꾸기", docsArr.get(i).title);
+    if (t) indexDoc.transact(() => { const d = docsArr.get(i); docsArr.delete(i, 1); docsArr.insert(i, [{ ...d, title: t }]); });
+  } else if (act === "del") {
+    if (await confirmBox("목록에서 삭제", `「${esc(docsArr.get(i).title)}」을(를) 목록에서 지울까요?<br>함께 쓰는 사람의 목록에서도 사라져요.`, "삭제"))
+      docsArr.delete(i, 1);
+  } else location.hash = "#/doc/" + id;
+};
+
+function addDoc(title, type, html) {
+  const id = uid();
+  docsArr.push([{ id, title, type, createdBy: me.name, createdAt: Date.now() }]);
+  if (html != null) pendingImport = { id, html };
+  location.hash = "#/doc/" + id;
+}
+async function importFile(file) {
+  if (!file) return;
+  const name = file.name.replace(/\.[^.]+$/, "");
+  const ext = (file.name.split(".").pop() || "").toLowerCase();
+  try {
+    if (ext === "docx") {
+      toast("워드 파일을 읽는 중…");
+      const mammoth = (await import("mammoth/mammoth.browser.js")).default;
+      const r = await mammoth.convertToHtml({ arrayBuffer: await file.arrayBuffer() });
+      addDoc(name, "docx", r.value || "<p></p>");
+    } else if (["md", "markdown", "txt"].includes(ext)) {
+      const text = await file.text();
+      addDoc(name, ext === "txt" ? "txt" : "md", ext === "txt" ? text.split(/\r?\n/).map((l) => `<p>${esc(l)}</p>`).join("") : marked.parse(text));
+    } else if (ext === "doc") {
+      toast("옛날 워드(.doc)는 못 읽어요. 워드에서 .docx로 저장해서 올려 주세요.");
+    } else toast("MD, TXT, DOCX 파일만 올릴 수 있어요.");
+  } catch (err) {
+    console.error(err);
+    toast("파일을 읽지 못했어요: " + err.message);
+  }
+}
+$("#uploadBtn").onclick = () => $("#fileInput").click();
+$("#fileInput").onchange = (e) => { importFile(e.target.files[0]); e.target.value = ""; };
+$("#newBtn").onclick = async () => { const t = await askText("새 원고 이름", "새 원고"); if (t) addDoc(t, "new", null); };
+const dz = $("#dropZone");
+dz.ondragover = (e) => { e.preventDefault(); dz.classList.add("over"); };
+dz.ondragleave = () => dz.classList.remove("over");
+dz.ondrop = (e) => { e.preventDefault(); dz.classList.remove("over"); importFile(e.dataTransfer.files[0]); };
+$("#logoutBtn").onclick = () => { localStorage.removeItem("nr_me"); location.hash = ""; location.reload(); };
+
+/* ───────── 3) 편집기 확장: 댓글 표시 + Ctrl+Enter ───────── */
+const CommentMark = Mark.create({
+  name: "comment",
+  excludes: "", // 여러 댓글이 같은 글자에 겹쳐도 됨
+  inclusive: false,
+  addAttributes() {
+    return { commentId: { default: null, parseHTML: (el) => el.getAttribute("data-comment-id"), renderHTML: (a) => ({ "data-comment-id": a.commentId }) } };
+  },
+  parseHTML: () => [{ tag: "span[data-comment-id]" }],
+  renderHTML: ({ HTMLAttributes }) => ["span", { ...HTMLAttributes, class: "cmark" }, 0],
+});
+const BookmarkMark = Mark.create({
+  name: "bookmark",
+  excludes: "",
+  inclusive: false,
+  addAttributes() {
+    return { user: { default: null, parseHTML: (el) => el.getAttribute("data-bookmark"), renderHTML: (a) => ({ "data-bookmark": a.user }) } };
+  },
+  parseHTML: () => [{ tag: "span[data-bookmark]" }],
+  renderHTML: ({ HTMLAttributes }) => ["span", HTMLAttributes, 0],
+}); // ⚠ 예전 방식 책갈피(본문 표시)를 읽기 위해서만 남겨 둠. 새 책갈피는 본문 밖(Y.Map)에 저장.
+const bmKey = new PluginKey("bookmarkDeco");
+const BookmarkDeco = Extension.create({
+  name: "bookmarkDeco",
+  addProseMirrorPlugins() {
+    return [new Plugin({ key: bmKey, props: { decorations: (state) => bookmarkDecos(state) } })];
+  },
+});
+const CommentKey = Extension.create({
+  name: "commentKey",
+  priority: 1000, // 줄바꿈(Ctrl+Enter) 기본 동작보다 먼저
+  addKeyboardShortcuts() {
+    return { "Mod-Enter": () => { startComment(); return true; } };
+  },
+});
+
+/* ───────── 4) 문서 열기 ───────── */
+function closeDoc() {
+  if (!cur) return;
+  cur.editor.destroy();
+  cur.provider.destroy();
+  cur.ydoc.destroy();
+  cur = null;
+  activeComment = null;
+}
+function openDoc(id) {
+  if (cur?.id === id) return showView("editorView");
+  closeDoc();
+  showView("editorView");
+  $("#docTitle").textContent = docInfo(id)?.title || "원고";
+  const ydoc = new Y.Doc();
+  const provider = new YProvider(location.host, id, ydoc, { party: PARTY, protocol: PROTO, params: { code: me.code } });
+  const comments = ydoc.getMap("comments");
+  const editor = new Editor({
+    element: $("#editor"),
+    extensions: [
+      StarterKit.configure({ undoRedo: false, link: false }),
+      Collaboration.configure({ document: ydoc }),
+      CollaborationCaret.configure({ provider, user: { name: me.name, color: me.color } }),
+      TextStyle, Color, BackgroundColor, FontSize,
+      TextAlign.configure({ types: ["heading", "paragraph"] }),
+      CommentMark, BookmarkMark, BookmarkDeco, CommentKey,
+    ],
+    editorProps: { attributes: { spellcheck: "false" } },
+  });
+  cur = { id, ydoc, provider, editor, comments };
+
+  provider.on("synced", (ok) => {
+    if (!ok || !cur || cur.id !== id) return;
+    if (pendingImport?.id === id) {
+      if (editor.isEmpty) editor.commands.setContent(pendingImport.html);
+      pendingImport = null;
+    }
+    stripOldBookmarkMarks();
+    if (!cur.jumped) { cur.jumped = true; setTimeout(() => { if (cur?.id === id && bookmarkPos(me.name) != null) { goBookmark(me.name); toast("🔖 내 책갈피 위치부터 펼쳤어요."); } }, 400); }
+    // 예전에 쓰다 만 내 댓글 초안 정리
+    comments.forEach((c, cid) => { if (c.get("status") === "draft" && c.get("author") === me.name && Date.now() - c.get("createdAt") > 60000) dropDraft(cid); });
+  });
+  provider.on("status", ({ status }) => {
+    const d = $("#connDot");
+    d.className = "conn " + status;
+    d.title = status === "connected" ? "실시간 연결됨" : "연결 중…";
+  });
+  provider.awareness.on("change", renderPresence);
+  comments.observeDeep(renderComments);
+  editor.on("transaction", updateToolbar);
+  editor.on("update", () => { updateStats(); clearTimeout(openDoc._t); openDoc._t = setTimeout(renderComments, 800); });
+  editor.view.dom.addEventListener("click", (e) => {
+    const ids = [];
+    let el = e.target.closest("[data-comment-id]");
+    while (el) { ids.push(el.getAttribute("data-comment-id")); el = el.parentElement.closest("[data-comment-id]"); }
+    const open = ids.find((cid) => comments.get(cid)?.get("status") === "open");
+    if (open) focusComment(open, false);
+  });
+  editor.view.dom.addEventListener("contextmenu", openCtxMenu);
+  ydoc.getMap("bookmarks").observe(() => { if (cur?.editor && !cur.editor.isDestroyed) cur.editor.view.dispatch(cur.editor.state.tr.setMeta(bmKey, "refresh")); });
+  buildToolbar();
+  renderComments();
+  renderPresence();
+  updateStats();
+}
+
+/* ───────── 5) 서식 도구 모음 ───────── */
+function buildToolbar() {
+  const sw = (list, kind) =>
+    list.map((c) => `<button class="sw sm" data-${kind}="${c}" style="background:${c}" title="${c}"></button>`).join("") +
+    `<button class="btn ghost sm" data-${kind}="none">없애기</button>`;
+  $("#toolbar").innerHTML = `
+    <button data-cmd="undo" title="실행 취소 (Ctrl+Z)">↶ 취소</button>
+    <button data-cmd="redo" title="다시 실행 (Ctrl+Y)">↷ 다시</button>
+    <span class="sep"></span>
+    <select id="blockSel" title="문단 모양">
+      <option value="p">본문</option><option value="1">제목 1</option><option value="2">제목 2</option><option value="3">제목 3</option>
+    </select>
+    <select id="sizeSel" title="글자 크기">
+      <option value="">크기</option>${[12, 14, 16, 18, 20, 24, 28, 32].map((s) => `<option value="${s}px">${s}</option>`).join("")}
+    </select>
+    <span class="sep"></span>
+    <button data-cmd="bold" title="굵게 (Ctrl+B)"><b>가</b></button>
+    <button data-cmd="italic" title="기울임 (Ctrl+I)"><i>가</i></button>
+    <button data-cmd="underline" title="밑줄 (Ctrl+U)"><u>가</u></button>
+    <button data-cmd="strike" title="취소선"><s>가</s></button>
+    <span class="menu-wrap"><button data-pop="fg" title="글자 색"><span class="a-fg">가</span>▾</button>
+      <div class="menu pal glass hidden" id="pop-fg">${sw(TEXT_COLORS, "fg")}</div></span>
+    <span class="menu-wrap"><button data-pop="bg" title="글자 바탕색"><span class="a-bg">가</span>▾</button>
+      <div class="menu pal glass hidden" id="pop-bg">${sw(BG_COLORS, "bg")}</div></span>
+    <span class="sep"></span>
+    <button data-cmd="left" title="왼쪽 정렬">⯇</button>
+    <button data-cmd="center" title="가운데 정렬">≡</button>
+    <button data-cmd="right" title="오른쪽 정렬">⯈</button>
+    <span class="sep"></span>
+    <button data-cmd="bullet" title="글머리 목록">• 목록</button>
+    <button data-cmd="ordered" title="번호 목록">1. 목록</button>
+    <button data-cmd="quote" title="인용">❝</button>
+    <button data-cmd="hr" title="구분선">―</button>
+    <button data-cmd="clear" title="서식 지우기">서식 지우기</button>
+    <span class="sep"></span>
+    <button data-cmd="comment" class="cbtn" title="선택한 글에 댓글 (Ctrl+Enter)">💬 댓글 달기</button>`;
+}
+$("#toolbar").onmousedown = (e) => { if (e.target.closest("button")) e.preventDefault(); }; // 선택 영역 유지
+$("#toolbar").onclick = (e) => {
+  if (!cur) return;
+  const b = e.target.closest("button");
+  if (!b) return;
+  const ch = () => cur.editor.chain().focus();
+  if (b.dataset.pop) {
+    const p = $("#pop-" + b.dataset.pop);
+    const was = p.classList.contains("hidden");
+    document.querySelectorAll(".pal").forEach((x) => x.classList.add("hidden"));
+    if (was) p.classList.remove("hidden");
+    return;
+  }
+  if (b.dataset.fg) { b.dataset.fg === "none" ? ch().unsetColor().run() : ch().setColor(b.dataset.fg).run(); return closePals(); }
+  if (b.dataset.bg) { b.dataset.bg === "none" ? ch().unsetBackgroundColor().run() : ch().setBackgroundColor(b.dataset.bg).run(); return closePals(); }
+  const map = {
+    undo: () => ch().undo().run(), redo: () => ch().redo().run(),
+    bold: () => ch().toggleBold().run(), italic: () => ch().toggleItalic().run(),
+    underline: () => ch().toggleUnderline().run(), strike: () => ch().toggleStrike().run(),
+    left: () => ch().setTextAlign("left").run(), center: () => ch().setTextAlign("center").run(), right: () => ch().setTextAlign("right").run(),
+    bullet: () => ch().toggleBulletList().run(), ordered: () => ch().toggleOrderedList().run(),
+    quote: () => ch().toggleBlockquote().run(), hr: () => ch().setHorizontalRule().run(),
+    clear: () => ch().unsetMark("bold").unsetMark("italic").unsetMark("underline").unsetMark("strike").unsetMark("code").unsetMark("textStyle").unsetTextAlign().run(),
+    comment: () => startComment(),
+  };
+  map[b.dataset.cmd]?.();
+};
+
+/* ───────── 5-1) 오른쪽 클릭 메뉴 ───────── */
+const ctxEl = document.createElement("div");
+ctxEl.id = "ctxMenu";
+ctxEl.className = "ctx glass hidden";
+document.body.appendChild(ctxEl);
+function openCtxMenu(e) {
+  if (!cur || e.shiftKey) return; // Shift + 오른쪽 클릭 = 브라우저 원래 메뉴
+  e.preventDefault();
+  const ed = cur.editor;
+  const empty = ed.state.selection.empty;
+  ctxEl._pos = ed.view.posAtCoords({ left: e.clientX, top: e.clientY })?.pos ?? ed.state.selection.from;
+  const sw = (list, kind) => list.map((c) => `<button class="sw sm" data-${kind}="${c}" style="background:${c}" title="${c}"></button>`).join("") +
+    `<button class="ctx-mini" data-${kind}="none">없애기</button>`;
+  ctxEl.innerHTML = `
+    <button class="ctx-item main" data-c="comment" ${empty ? "disabled" : ""}>💬 댓글 달기 <span class="k">Ctrl+Enter</span></button>
+    <button class="ctx-item" data-c="bookmark">🔖 여기에 내 책갈피</button>
+    ${empty ? '<div class="ctx-hint">글을 먼저 드래그해서 선택하세요</div>' : ""}
+    <div class="ctx-sep"></div>
+    <div class="ctx-row">
+      <button data-c="bold" class="${ed.isActive("bold") ? "on" : ""}" title="굵게"><b>가</b></button>
+      <button data-c="italic" class="${ed.isActive("italic") ? "on" : ""}" title="기울임"><i>가</i></button>
+      <button data-c="underline" class="${ed.isActive("underline") ? "on" : ""}" title="밑줄"><u>가</u></button>
+      <button data-c="strike" class="${ed.isActive("strike") ? "on" : ""}" title="취소선"><s>가</s></button>
+    </div>
+    <div class="ctx-label">글자 색</div><div class="ctx-row wrap">${sw(TEXT_COLORS, "fg")}</div>
+    <div class="ctx-label">바탕색</div><div class="ctx-row wrap">${sw(BG_COLORS, "bg")}</div>
+    <div class="ctx-label">글자 크기</div>
+    <div class="ctx-row wrap">${["작게:14px", "보통:", "크게:20px", "아주 크게:28px"].map((x) => { const [l, v] = x.split(":"); return `<button class="ctx-mini" data-size="${v}">${l}</button>`; }).join("")}</div>
+    <div class="ctx-sep"></div>
+    <button class="ctx-item" data-c="clear">서식 지우기</button>
+    <button class="ctx-item" data-c="copy" ${empty ? "disabled" : ""}>복사 <span class="k">Ctrl+C</span></button>
+    <button class="ctx-item" data-c="cut" ${empty ? "disabled" : ""}>잘라내기 <span class="k">Ctrl+X</span></button>
+    <div class="ctx-hint">브라우저 원래 메뉴: Shift + 오른쪽 클릭</div>`;
+  ctxEl.classList.remove("hidden");
+  ctxEl._openedAt = Date.now();
+  const w = ctxEl.offsetWidth, h = ctxEl.offsetHeight;
+  ctxEl.style.left = Math.max(8, Math.min(e.clientX, innerWidth - w - 8)) + "px";
+  ctxEl.style.top = Math.max(8, Math.min(e.clientY, innerHeight - h - 8)) + "px";
+}
+const closeCtx = () => ctxEl.classList.add("hidden");
+ctxEl.onmousedown = (e) => e.preventDefault(); // 선택 영역 유지
+ctxEl.onclick = async (e) => {
+  const b = e.target.closest("button");
+  if (!b || b.disabled || !cur) return;
+  const ch = () => cur.editor.chain().focus();
+  const d = b.dataset;
+  if (d.fg) d.fg === "none" ? ch().unsetColor().run() : ch().setColor(d.fg).run();
+  else if (d.bg) d.bg === "none" ? ch().unsetBackgroundColor().run() : ch().setBackgroundColor(d.bg).run();
+  else if (d.size !== undefined) d.size ? ch().setFontSize(d.size).run() : ch().unsetFontSize().run();
+  else if (d.c === "comment") { closeCtx(); return startComment(); }
+  else if (d.c === "bookmark") { closeCtx(); return setBookmark(ctxEl._pos); }
+  else if (d.c === "bold") ch().toggleBold().run();
+  else if (d.c === "italic") ch().toggleItalic().run();
+  else if (d.c === "underline") ch().toggleUnderline().run();
+  else if (d.c === "strike") ch().toggleStrike().run();
+  else if (d.c === "clear") ch().unsetMark("bold").unsetMark("italic").unsetMark("underline").unsetMark("strike").unsetMark("code").unsetMark("textStyle").run();
+  else if (d.c === "copy" || d.c === "cut") {
+    const { from, to } = cur.editor.state.selection;
+    try {
+      await navigator.clipboard.writeText(cur.editor.state.doc.textBetween(from, to, "\n"));
+      if (d.c === "cut") ch().deleteSelection().run();
+      toast(d.c === "cut" ? "잘라냈어요." : "복사했어요.");
+    } catch { toast("복사하지 못했어요. Ctrl+C 를 써 주세요."); }
+  }
+  closeCtx();
+};
+document.addEventListener("mousedown", (e) => { if (!e.target.closest("#ctxMenu")) closeCtx(); });
+document.addEventListener("keydown", (e) => { if (e.key === "Escape") closeCtx(); });
+window.addEventListener("scroll", () => { if (Date.now() - (ctxEl._openedAt || 0) > 500) closeCtx(); }, true);
+window.addEventListener("resize", closeCtx);
+
+const closePals = () => document.querySelectorAll(".pal").forEach((x) => x.classList.add("hidden"));
+document.addEventListener("click", (e) => {
+  if (!e.target.closest(".menu-wrap")) { closePals(); $("#exportMenu").classList.add("hidden"); }
+});
+document.addEventListener("change", (e) => {
+  if (!cur) return;
+  if (e.target.id === "blockSel") {
+    const v = e.target.value;
+    v === "p" ? cur.editor.chain().focus().setParagraph().run() : cur.editor.chain().focus().setHeading({ level: +v }).run();
+  }
+  if (e.target.id === "sizeSel") {
+    const v = e.target.value;
+    v ? cur.editor.chain().focus().setFontSize(v).run() : cur.editor.chain().focus().unsetFontSize().run();
+  }
+});
+function updateToolbar() {
+  if (!cur) return;
+  const ed = cur.editor;
+  const on = { bold: "bold", italic: "italic", underline: "underline", strike: "strike", bullet: "bulletList", ordered: "orderedList", quote: "blockquote" };
+  for (const [cmd, name] of Object.entries(on)) $(`#toolbar [data-cmd="${cmd}"]`)?.classList.toggle("on", ed.isActive(name));
+  for (const a of ["left", "center", "right"]) $(`#toolbar [data-cmd="${a}"]`)?.classList.toggle("on", ed.isActive({ textAlign: a }));
+  const bs = $("#blockSel");
+  if (bs) bs.value = [1, 2, 3].find((l) => ed.isActive("heading", { level: l })) || "p";
+  const ss = $("#sizeSel");
+  if (ss) ss.value = ed.getAttributes("textStyle").fontSize || "";
+  const cb = $("#toolbar .cbtn");
+  if (cb) cb.disabled = ed.state.selection.empty;
+}
+
+/* ───────── 6) 댓글 ───────── */
+function startComment() {
+  if (!cur) return;
+  const ed = cur.editor;
+  const { from, to, empty } = ed.state.selection;
+  if (empty) return toast("먼저 댓글 달 글을 드래그해서 선택하세요.");
+  const quote = ed.state.doc.textBetween(from, to, " ").slice(0, 300);
+  const id = uid();
+  const c = new Y.Map();
+  cur.ydoc.transact(() => {
+    c.set("id", id); c.set("quote", quote); c.set("author", me.name); c.set("color", me.color);
+    c.set("text", ""); c.set("createdAt", Date.now()); c.set("status", "draft"); c.set("replies", new Y.Array());
+    cur.comments.set(id, c);
+  });
+  ed.chain().setMark("comment", { commentId: id }).run();
+  showComposer(id, quote);
+}
+function showComposer(id, quote) {
+  document.body.classList.add("panel-open");
+  $("#composer").innerHTML = `
+    <div class="ccard composing">
+      <div class="quote">“${esc(quote)}”</div>
+      <label class="fix-label">✏️ 수정 문장 <span>(적으면 [등록] 때 위 문장이 이걸로 바뀌어요 · 비우면 댓글만)</span></label>
+      <textarea id="newFix" class="fix-input" placeholder="바꿀 문장 (선택)"></textarea>
+      <div class="ai-box">
+        <div class="ai-head">🤖 AI 추천 받기 <span class="hint">말투를 누르면 3개를 만들어 줘요</span></div>
+        <div class="ai-tones">
+          <button class="chip" data-tone="natural">자연스럽게</button><button class="chip" data-tone="concise">간결하게</button>
+          <button class="chip" data-tone="emotive">감성적으로</button><button class="chip" data-tone="spell">맞춤법만</button>
+        </div>
+        <div id="aiList"></div>
+      </div>
+      <textarea id="newComment" placeholder="고칠 점이나 의견 (Ctrl+Enter로 등록)"></textarea>
+      <div class="row"><button class="btn ghost sm" id="ccCancel">취소</button><button class="btn primary sm" id="ccOk">등록</button></div>
+    </div>`;
+  const ta = $("#newComment");
+  const fx = $("#newFix");
+  fx.focus();
+  const ok = () => {
+    const text = ta.value.trim();
+    const fix = fx.value.replace(/\r?\n/g, " ").trim();
+    if (!text && !fix) return toast("수정 문장이나 의견 중 하나는 적어 주세요.");
+    const c = cur.comments.get(id);
+    if (!c) return;
+    if (fix && fix !== quote && !replaceMarked(id, fix)) return toast("본문에서 그 문장을 찾지 못했어요. 상대가 방금 지웠을 수 있어요.");
+    cur.ydoc.transact(() => {
+      c.set("text", text);
+      if (fix && fix !== quote) { c.set("fix", fix); c.set("fixedBy", me.name); }
+      c.set("status", "open"); c.set("createdAt", Date.now());
+    });
+    $("#composer").innerHTML = "";
+    focusComment(id, false);
+    if (fix && fix !== quote) toast("본문을 수정 문장으로 바꿨어요.");
+  };
+  const keys = (e) => { if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) { e.preventDefault(); ok(); } if (e.key === "Escape") cancel(); };
+  ta.onkeydown = keys;
+  fx.onkeydown = keys;
+  const cancel = () => { dropDraft(id); $("#composer").innerHTML = ""; };
+  $("#ccOk").onclick = ok;
+  $("#ccCancel").onclick = cancel;
+  // AI 추천
+  const box = $("#composer .ai-box");
+  box.onclick = async (e) => {
+    const tone = e.target.dataset.tone;
+    if (tone) {
+      box.querySelectorAll(".chip").forEach((c) => c.classList.toggle("on", c === e.target));
+      $("#aiList").innerHTML = `<div class="ai-wait">AI가 문장을 다듬는 중… (5~15초)</div>`;
+      const { before, after } = aroundText(id);
+      try {
+        const r = await fetch("/api/suggest", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ code: me.code, text: quote, tone, before, after }) });
+        const j = await r.json().catch(() => ({}));
+        if (!$("#aiList")) return;
+        if (!r.ok || !j.suggestions?.length) { $("#aiList").innerHTML = `<div class="ai-err">${esc(j.error || "AI 추천을 받지 못했어요.")}</div>`; return; }
+        $("#aiList").innerHTML = j.suggestions.map((t, i) => `
+          <div class="ai-item"><button class="ai-pick" data-i="${i}" title="누르면 바로 본문이 바뀌어요">${esc(t)}</button>
+          <button class="ai-edit" data-i="${i}" title="수정 문장 칸에 넣고 직접 손보기">✏️</button></div>`).join("") +
+          `<div class="hint">문장을 누르면 바로 바뀌어요 · ✏️는 칸에 넣고 손본 뒤 [등록]</div>`;
+        $("#aiList").dataset.items = JSON.stringify(j.suggestions);
+      } catch { if ($("#aiList")) $("#aiList").innerHTML = `<div class="ai-err">인터넷 연결을 확인해 주세요.</div>`; }
+      return;
+    }
+    const b = e.target.closest(".ai-pick, .ai-edit");
+    if (!b) return;
+    const t = JSON.parse($("#aiList").dataset.items || "[]")[+b.dataset.i];
+    if (!t) return;
+    fx.value = t;
+    if (b.classList.contains("ai-pick")) ok();
+    else fx.focus();
+  };
+}
+function aroundText(id) {
+  const r = markRanges(id);
+  if (!r.length) return { before: "", after: "" };
+  const doc = cur.editor.state.doc;
+  const from = r[0].from, to = r[r.length - 1].to;
+  return { before: doc.textBetween(Math.max(0, from - 200), from, "\n"), after: doc.textBetween(to, Math.min(doc.content.size, to + 200), "\n") };
+}
+// 댓글이 달린 구간의 글자를 새 글로 바꾼다 (첫 글자의 서식과 댓글 표시는 유지)
+function replaceMarked(id, newText) {
+  const ranges = markRanges(id);
+  if (!ranges.length) return false;
+  const from = ranges[0].from, to = ranges[ranges.length - 1].to;
+  const first = cur.editor.state.doc.nodeAt(from);
+  const marks = first?.marks || [ranges[0].mark];
+  const tr = cur.editor.state.tr.replaceWith(from, to, cur.editor.schema.text(newText, marks));
+  cur.editor.view.dispatch(tr);
+  return true;
+}
+function quoteHtml(o) {
+  if (o.fix) return `<div class="quote fixq"><span class="old">${esc(o.quote)}</span><span class="arrow">→</span><span class="new">${esc(o.fix)}</span></div>`;
+  return `<div class="quote">“${esc(o.quote)}”</div>`;
+}
+function markRanges(id) {
+  const out = [];
+  cur.editor.state.doc.descendants((node, pos) => {
+    if (!node.isText) return;
+    const m = node.marks.find((m) => m.type.name === "comment" && m.attrs.commentId === id);
+    if (m) out.push({ from: pos, to: pos + node.nodeSize, mark: m });
+  });
+  return out;
+}
+function dropDraft(id) {
+  if (!cur) return;
+  const ranges = markRanges(id);
+  if (ranges.length) {
+    const tr = cur.editor.state.tr;
+    ranges.forEach((r) => tr.removeMark(r.from, r.to, r.mark));
+    cur.editor.view.dispatch(tr);
+  }
+  cur.comments.delete(id);
+}
+function firstPos(id) {
+  let p = Infinity;
+  cur.editor.state.doc.descendants((node, pos) => {
+    if (p !== Infinity) return false;
+    if (node.isText && node.marks.some((m) => m.type.name === "comment" && m.attrs.commentId === id)) p = pos;
+  });
+  return p;
+}
+function commentObj(c) {
+  return {
+    id: c.get("id"), quote: c.get("quote"), author: c.get("author"), color: c.get("color"), text: c.get("text"),
+    createdAt: c.get("createdAt"), status: c.get("status"), fix: c.get("fix"), reverted: c.get("reverted"), resolvedBy: c.get("resolvedBy"), resolvedAt: c.get("resolvedAt"),
+    replies: c.get("replies")?.toArray() || [],
+  };
+}
+function repliesHtml(o) {
+  return o.replies.map((r) => `
+    <div class="reply"><div class="who"><i style="background:${r.color}"></i>${esc(r.author)}<span class="time">${fmt(r.createdAt)}</span>
+    ${r.author === me.name && o.status === "open" ? `<button class="x" data-del-reply="${r.id}" title="내 답글 지우기">✕</button>` : ""}</div>
+    <div class="txt">${esc(r.text)}</div></div>`).join("");
+}
+function renderComments() {
+  if (!cur) return;
+  const all = [];
+  cur.comments.forEach((c) => all.push(commentObj(c)));
+  const open = all.filter((o) => o.status === "open").map((o) => ({ ...o, pos: firstPos(o.id) })).sort((a, b) => a.pos - b.pos);
+  $("#openCount").textContent = open.length;
+  $("#openCountM").textContent = open.length;
+  // 본문 형광 표시: 열린 댓글과 내가 쓰는 중인 댓글만
+  const css = all
+    .filter((o) => o.status === "open" || (o.status === "draft" && o.author === me.name))
+    .map((o) => `.ProseMirror span[data-comment-id="${o.id}"]{background:${o.id === activeComment ? "rgba(255,196,0,.6)" : "rgba(255,214,0,.32)"};border-bottom:2px solid ${o.color || "#f5b400"};cursor:pointer}`)
+    .join("\n");
+  let st = $("#cstyle");
+  if (!st) { st = document.createElement("style"); st.id = "cstyle"; document.head.appendChild(st); }
+  st.textContent = css;
+
+  const typing = document.activeElement?.closest?.(".ccard")?.dataset.id;
+  const keep = {};
+  document.querySelectorAll(".reply-input").forEach((t) => { if (t.value) keep[t.dataset.id] = t.value; });
+  $("#commentList").innerHTML = open.length
+    ? open.map((o) => `
+      <div class="ccard ${o.id === activeComment ? "active" : ""} ${o.pos === Infinity ? "lost" : ""}" data-id="${o.id}">
+        <div class="who"><i style="background:${o.color}"></i>${esc(o.author)}<span class="time">${fmt(o.createdAt)}</span></div>
+        ${quoteHtml(o)}${o.pos === Infinity ? '<span class="tag">본문에서 지워짐</span>' : ""}
+        ${o.text ? `<div class="txt">${esc(o.text)}</div>` : ""}
+        ${repliesHtml(o)}
+        <textarea class="reply-input" data-id="${o.id}" placeholder="답글 달기 (Ctrl+Enter)"></textarea>
+        <div class="row">
+          ${o.fix && o.pos !== Infinity ? `<button class="btn ghost sm" data-revert="${o.id}" title="본문을 원래 문장으로 되돌림">↩ 원래대로</button>` : ""}
+          ${o.author === me.name ? `<button class="btn ghost sm" data-del="${o.id}">삭제</button>` : ""}
+          <button class="btn sm" data-reply="${o.id}">답글</button>
+          <button class="btn primary sm" data-done="${o.id}">✓ 완료</button>
+        </div>
+      </div>`).join("")
+    : `<div class="empty">열린 댓글이 없어요.<br>본문 글을 드래그하고 <b>Ctrl + Enter</b>를 눌러 보세요.</div>`;
+  for (const [id, v] of Object.entries(keep)) { const t = document.querySelector(`.reply-input[data-id="${id}"]`); if (t) t.value = v; }
+  if (typing) document.querySelector(`.reply-input[data-id="${typing}"]`)?.focus();
+}
+function addReply(id) {
+  const ta = document.querySelector(`.reply-input[data-id="${id}"]`);
+  const text = ta?.value.trim();
+  if (!text) return toast("답글 내용을 적어 주세요.");
+  ta.value = "";
+  cur.comments.get(id)?.get("replies").push([{ id: uid(), author: me.name, color: me.color, text, createdAt: Date.now() }]);
+}
+$("#commentList").onclick = async (e) => {
+  const t = e.target;
+  if (t.dataset.reply) return addReply(t.dataset.reply);
+  if (t.dataset.revert) {
+    const c = cur.comments.get(t.dataset.revert);
+    if (!(await confirmBox("원래대로", "본문의 이 구간을 원래 문장으로 되돌릴까요?", "되돌리기"))) return;
+    if (!replaceMarked(t.dataset.revert, c.get("quote"))) return toast("본문에서 그 구간을 찾지 못했어요.");
+    cur.ydoc.transact(() => { c.delete("fix"); c.delete("fixedBy"); });
+    return toast("원래 문장으로 되돌렸어요.");
+  }
+  if (t.dataset.done) {
+    const c = cur.comments.get(t.dataset.done);
+    cur.ydoc.transact(() => { c.set("status", "resolved"); c.set("resolvedBy", me.name); c.set("resolvedAt", Date.now()); });
+    if (activeComment === t.dataset.done) activeComment = null;
+    return toast("완료 처리했어요. 「🗂 완료 기록」에서 다시 볼 수 있어요.");
+  }
+  if (t.dataset.del) {
+    if (await confirmBox("댓글 삭제", "이 댓글을 완전히 지울까요? (완료 기록에도 남지 않아요)", "삭제")) dropDraft(t.dataset.del);
+    return;
+  }
+  if (t.dataset.delReply) {
+    const card = t.closest(".ccard");
+    const arr = cur.comments.get(card.dataset.id).get("replies");
+    const i = arr.toArray().findIndex((r) => r.id === t.dataset.delReply);
+    if (i >= 0) arr.delete(i, 1);
+    return;
+  }
+  const card = t.closest(".ccard");
+  if (card && !t.closest("textarea")) focusComment(card.dataset.id, true);
+};
+$("#commentList").onkeydown = (e) => {
+  if (e.target.classList.contains("reply-input") && e.key === "Enter" && (e.ctrlKey || e.metaKey)) { e.preventDefault(); addReply(e.target.dataset.id); }
+};
+function focusComment(id, scrollText) {
+  activeComment = id;
+  document.body.classList.add("panel-open");
+  renderComments();
+  scrollInside(document.querySelector(`.ccard[data-id="${id}"]`), "nearest");
+  if (scrollText) scrollInside(document.querySelector(`.ProseMirror span[data-comment-id="${id}"]`), "center");
+}
+
+/* ───────── 책갈피 (이용자마다 1개) ───────── */
+function ysync(state) {
+  const y = ySyncPluginKey.getState(state || cur.editor.state);
+  return y?.binding?.mapping && y.type ? y : null;
+}
+// 책갈피 위치(본문 안 숫자 위치). 글이 고쳐져도 Yjs 상대 위치라 따라 움직임
+function bookmarkPos(name, state) {
+  if (!cur) return null;
+  const b = cur.ydoc.getMap("bookmarks").get(name);
+  const y = ysync(state);
+  if (!b?.rel || !y) return null;
+  try {
+    const pos = relativePositionToAbsolutePosition(cur.ydoc, y.type, Y.createRelativePositionFromJSON(b.rel), y.binding.mapping);
+    const size = (state || cur.editor.state).doc.content.size;
+    return pos == null ? null : Math.max(0, Math.min(pos, size));
+  } catch { return null; }
+}
+function bookmarkDecos(state) {
+  if (!cur || !cur.ydoc) return null;
+  const decos = [];
+  cur.ydoc.getMap("bookmarks").forEach((b, name) => {
+    const pos = bookmarkPos(name, state);
+    if (pos == null) return;
+    decos.push(Decoration.widget(pos, () => {
+      const el = document.createElement("span");
+      el.className = "bm-flag" + (name === me.name ? " mine" : "");
+      el.setAttribute("data-bookmark", name);
+      el.style.setProperty("--c", b.color || "#7c9cff");
+      el.textContent = name === me.name ? "🔖" : "🔖 " + name;
+      el.title = name === me.name ? "누르면 내 책갈피를 빼요" : name + " 님의 책갈피";
+      el.contentEditable = "false";
+      el.addEventListener("mousedown", (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        if (name === me.name) { clearBookmark(); toast("내 책갈피를 뺐어요."); }
+        else toast(name + " 님의 책갈피예요. 내 것만 뺄 수 있어요.");
+      });
+      return el;
+    }, { key: "bm-" + name + "-" + (b.at || 0), side: -1, ignoreSelection: true }));
+  });
+  return decos.length ? DecorationSet.create(state.doc, decos) : null;
+}
+function stripOldBookmarkMarks() {
+  if (!cur) return;
+  const tr = cur.editor.state.tr;
+  let n = 0;
+  cur.editor.state.doc.descendants((node, pos) => {
+    if (!node.isText) return;
+    for (const m of node.marks) if (m.type.name === "bookmark") { tr.removeMark(pos, pos + node.nodeSize, m); n++; }
+  });
+  if (n) cur.editor.view.dispatch(tr);
+}
+function setBookmark(pos) {
+  const ed = cur.editor;
+  const doc = ed.state.doc;
+  const y = ysync();
+  if (!y) return toast("아직 연결 중이에요. 잠시 뒤 다시 눌러 주세요.");
+  pos = Math.max(1, Math.min(pos, doc.content.size - 1));
+  const $p = doc.resolve(pos);
+  if (!$p.parent.isTextblock) return toast("글자 위에서 눌러 주세요.");
+  // 누른 단어의 "끝"(문장부호 포함)에 꽂기. 줄 끝을 누르면 문단 끝.
+  const text = $p.parent.textContent;
+  let i = Math.min(pos - $p.start(), text.length);
+  while (i < text.length && !/\s/.test(text[i])) i++;
+  const at = $p.start() + i;
+  const rel = absolutePositionToRelativePosition(at, y.type, y.binding.mapping);
+  cur.ydoc.getMap("bookmarks").set(me.name, { rel: Y.relativePositionToJSON(rel), at: Date.now(), color: me.color });
+  toast("🔖 책갈피를 꽂았어요. 다음에 열면 여기서부터 보여요.");
+}
+function clearBookmark() {
+  cur.ydoc.getMap("bookmarks").delete(me.name);
+}
+function goBookmark(name) {
+  const pos = bookmarkPos(name);
+  if (pos == null) return toast("책갈피 위치를 찾지 못했어요.");
+  const el = [...document.querySelectorAll(".ProseMirror .bm-flag")].find((s) => s.getAttribute("data-bookmark") === name);
+  if (el) {
+    scrollInside(el, "center");
+    el.classList.add("flash");
+    setTimeout(() => el.classList.remove("flash"), 1600);
+  } else {
+    const dom = cur.editor.view.domAtPos(pos).node;
+    scrollInside(dom.nodeType === 3 ? dom.parentElement : dom, "center");
+  }
+}
+$("#bookmarkBtn").onclick = () => {
+  if (!cur) return;
+  const meta = cur.ydoc.getMap("bookmarks");
+  const doc = cur.editor.state.doc;
+  const total = doc.content.size || 1;
+  const list = [];
+  meta.forEach((b, user) => {
+    const pos = bookmarkPos(user);
+    if (pos == null) return;
+    const $p = doc.resolve(Math.min(pos, doc.content.size));
+    list.push({ user, pct: Math.round((pos / total) * 100), snippet: $p.parent.textContent.slice(0, 50), at: b.at, color: b.color || "#7c9cff" });
+  });
+  list.sort((a, b) => (a.user === me.name ? -1 : b.user === me.name ? 1 : a.pct - b.pct));
+  const mine = list.some((b) => b.user === me.name);
+  modal({
+    title: "🔖 책갈피",
+    html: `<div class="bm-list">${list.length ? list.map((b) => `
+      <div class="bm-item"><div class="who"><i style="background:${b.color}"></i>${esc(b.user)}${b.user === me.name ? " (나)" : ""}<span class="time">${fmt(b.at)}</span></div>
+      <div class="bm-bar"><span style="width:${b.pct}%"></span></div>
+      <div class="bm-snip">전체의 ${b.pct}% 지점 · “${esc(b.snippet)}…”</div>
+      <button class="btn sm primary" data-go="${esc(b.user)}">이 위치로 이동</button></div>`).join("")
+      : `<p class="empty">아직 꽂은 책갈피가 없어요.<br>본문에서 마우스 오른쪽 버튼 → [🔖 여기에 내 책갈피]</p>`}</div>
+      ${mine ? '<div class="bm-foot"><button class="btn ghost sm" data-clear="1">내 책갈피 빼기</button></div>' : ""}`,
+    buttons: [{ label: "닫기" }],
+  });
+  $(".modal-box").onclick = (e) => {
+    if (e.target.dataset.go) { const n = e.target.dataset.go; $("#modal").classList.add("hidden"); goBookmark(n); }
+    if (e.target.dataset.clear) { clearBookmark(); $("#modal").classList.add("hidden"); toast("내 책갈피를 뺐어요."); }
+  };
+};
+
+/* 완료 기록 팝업 */
+$("#logBtn").onclick = () => {
+  if (!cur) return;
+  const done = [];
+  cur.comments.forEach((c) => { if (c.get("status") === "resolved") done.push(commentObj(c)); });
+  done.sort((a, b) => b.resolvedAt - a.resolvedAt);
+  modal({
+    title: `🗂 완료 기록 (${done.length}개)`,
+    html: done.length
+      ? `<div class="log-list">${done.map((o) => `
+        <div class="ccard log" data-id="${o.id}">
+          <div class="who"><i style="background:${o.color}"></i>${esc(o.author)}<span class="time">${fmt(o.createdAt)}</span></div>
+          ${quoteHtml(o)}
+          ${o.text ? `<div class="txt">${esc(o.text)}</div>` : ""}
+          ${repliesHtml({ ...o, status: "resolved" })}
+          <div class="done-by">✓ ${esc(o.resolvedBy)} 님이 완료 · ${fmt(o.resolvedAt)}
+          <button class="btn ghost sm" data-reopen="${o.id}">다시 열기</button></div>
+        </div>`).join("")}</div>`
+      : `<p class="empty">아직 완료한 댓글이 없어요.</p>`,
+    buttons: [{ label: "닫기", cls: "primary" }],
+  });
+  $(".log-list")?.addEventListener("click", (e) => {
+    const id = e.target.dataset.reopen;
+    if (!id) return;
+    const c = cur.comments.get(id);
+    cur.ydoc.transact(() => { c.set("status", "open"); c.delete("resolvedBy"); c.delete("resolvedAt"); });
+    e.target.closest(".ccard").remove();
+    toast("댓글을 다시 열었어요.");
+  });
+};
+
+/* ───────── 7) 접속자 · 글자 수 · 내려받기 ───────── */
+function renderPresence() {
+  if (!cur) return;
+  const seen = new Map();
+  cur.provider.awareness.getStates().forEach((s) => { if (s.user?.name) seen.set(s.user.name, s.user.color); });
+  $("#presence").innerHTML = [...seen].map(([n, c]) => `<span class="pchip" style="--c:${c}"><i></i>${esc(n)}</span>`).join("");
+}
+function updateStats() {
+  if (!cur) return;
+  const t = cur.editor.getText();
+  const all = t.replace(/\n/g, "").length;
+  const noSp = t.replace(/\s/g, "").length;
+  $("#statusBar").textContent = `글자 수 ${all.toLocaleString()}자 (공백 제외 ${noSp.toLocaleString()}자) · 원고지 약 ${Math.ceil(all / 200).toLocaleString()}매`;
+}
+$("#exportBtn").onclick = () => $("#exportMenu").classList.toggle("hidden");
+$("#exportMenu").onclick = (e) => {
+  const kind = e.target.dataset.export;
+  if (!kind || !cur) return;
+  $("#exportMenu").classList.add("hidden");
+  const title = docInfo(cur.id)?.title || "원고";
+  const holder = document.createElement("div");
+  holder.innerHTML = cur.editor.getHTML();
+  holder.querySelectorAll("span[data-comment-id], span[data-bookmark]").forEach((s) => s.replaceWith(...s.childNodes)); // 댓글 표시는 빼고 내보내기
+  const d = new Date();
+  const stamp = `${d.getFullYear()}${String(d.getMonth() + 1).padStart(2, "0")}${String(d.getDate()).padStart(2, "0")}`;
+  let blob, fname;
+  if (kind === "md") {
+    const td = new TurndownService({ headingStyle: "atx", bulletListMarker: "-" });
+    blob = new Blob([td.turndown(holder.innerHTML)], { type: "text/markdown;charset=utf-8" });
+    fname = `${stamp}_${title}.md`;
+  } else {
+    const html = `<html xmlns:o="urn:schemas-microsoft-com:office:office" xmlns:w="urn:schemas-microsoft-com:office:word"><head><meta charset="utf-8"><title>${esc(title)}</title>
+      <style>body{font-family:'맑은 고딕',sans-serif;font-size:11pt;line-height:1.7}</style></head><body>${holder.innerHTML}</body></html>`;
+    blob = new Blob(["﻿", html], { type: "application/msword" });
+    fname = `${stamp}_${title}.doc`;
+  }
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob);
+  a.download = fname;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 2000);
+};
+$("#backBtn").onclick = () => (location.hash = "");
+$("#panelToggle").onclick = () => document.body.classList.toggle("panel-open");
+
+/* ───────── 상단 메뉴 고정: 본문·댓글 칸 안에서만 스크롤 ───────── */
+function scrollInside(el, mode) {
+  if (!el) return;
+  const box = el.closest(".paper-scroll, .comment-list, .modal-body");
+  if (!box) return;
+  const r = el.getBoundingClientRect(), b = box.getBoundingClientRect();
+  let delta;
+  if (mode === "nearest") { if (r.top < b.top) delta = r.top - b.top - 8; else if (r.bottom > b.bottom) delta = r.bottom - b.bottom + 8; else return; }
+  else delta = r.top - b.top - (b.height - r.height) / 2;
+  box.scrollBy({ top: delta, behavior: "smooth" });
+}
+// 브라우저가 화면 전체를 밀어 올리면 즉시 원위치 (메뉴가 위로 사라지지 않게)
+const LOCKED = () => [document.documentElement, document.body, ...document.querySelectorAll(".view, .workspace")];
+document.addEventListener("scroll", (e) => {
+  const t = e.target === document ? document.documentElement : e.target;
+  if (LOCKED().includes(t) && t.scrollTop) t.scrollTop = 0;
+  if (t === document.documentElement && window.scrollY) window.scrollTo(0, 0);
+}, true);
+
+/* ───────── 새 버전 자동 새로고침 (예전 화면이 남아 글을 망가뜨리지 않도록) ───────── */
+const MY_BUNDLE = ([...document.scripts].find((x) => x.type === "module")?.src || "").replace(location.origin, "");
+async function checkVersion() {
+  try {
+    const html = await fetch("/", { cache: "no-store" }).then((r) => r.text());
+    const m = html.match(/\/assets\/index-[\w-]+\.js/);
+    if (m && MY_BUNDLE && MY_BUNDLE !== m[0]) {
+      toast("새 버전이 나와서 새로고침할게요…");
+      setTimeout(() => location.reload(), 1500);
+    }
+  } catch {}
+}
+setInterval(checkVersion, 60000);
+document.addEventListener("visibilitychange", () => { if (!document.hidden) checkVersion(); });
+checkVersion();
+
+/* ───────── 시작 ───────── */
+if (me?.name && me?.code !== undefined) {
+  fetch("/api/check?code=" + encodeURIComponent(me.code))
+    .then((r) => r.json())
+    .then((r) => (r.ok ? start() : initLogin()))
+    .catch(() => start());
+} else initLogin();

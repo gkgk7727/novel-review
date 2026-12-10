@@ -1,0 +1,33 @@
+{
+  "name": "novel-review",
+  "version": "1.0.0",
+  "scripts": {
+    "build": "vite build",
+    "deploy": "vite build && wrangler deploy",
+    "dev": "vite build && wrangler dev"
+  },
+  "dependencies": {
+    "@tiptap/core": "^3.35.1",
+    "@tiptap/extension-collaboration": "^3.35.1",
+    "@tiptap/extension-collaboration-caret": "^3.35.1",
+    "@tiptap/extension-highlight": "^3.35.1",
+    "@tiptap/extension-text-align": "^3.35.1",
+    "@tiptap/extension-text-style": "^3.35.1",
+    "@tiptap/pm": "^3.35.1",
+    "@tiptap/starter-kit": "^3.35.1",
+    "@tiptap/y-tiptap": "^3.3.1",
+    "mammoth": "^1.13.1",
+    "marked": "^18.4.0",
+    "partyserver": "^0.5.10",
+    "turndown": "^7.2.5",
+    "y-partyserver": "^2.2.0",
+    "y-protocols": "^1.0.7",
+    "yjs": "^13.6.33"
+  },
+  "devDependencies": {
+    "vite": "^8.4.1",
+    "wrangler": "^4.171.0"
+  },
+  "private": true,
+  "type": "module"
+}

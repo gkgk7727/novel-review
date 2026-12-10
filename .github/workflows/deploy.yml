@@ -1,0 +1,32 @@
+name: Cloudflare에 자동 배포
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+concurrency: deploy
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - name: 열쇠(시크릿) 확인
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          ACCESS_CODE: ${{ secrets.ACCESS_CODE }}
+        run: |
+          [ -n "$CLOUDFLARE_API_TOKEN" ] || { echo "::error::CLOUDFLARE_API_TOKEN 시크릿이 없습니다"; exit 1; }
+          [ -n "$ACCESS_CODE" ] || { echo "::error::ACCESS_CODE(입장 코드) 시크릿이 없습니다. 비어 있으면 누구나 들어올 수 있어 배포를 멈춥니다"; exit 1; }
+          echo "$CLOUDFLARE_ACCOUNT_ID" | grep -Eq '^[0-9a-f]{32}$' || { echo "::error::CLOUDFLARE_ACCOUNT_ID 는 32자리 영문·숫자만 넣어야 합니다 (주소 전체 X)"; exit 1; }
+      - run: npm ci --no-audit --no-fund
+      - run: npx vite build
+      - name: 배포
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          ACCESS_CODE: ${{ secrets.ACCESS_CODE }}
+        run: npx wrangler deploy --var "ACCESS_CODE:$ACCESS_CODE"

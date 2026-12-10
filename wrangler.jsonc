@@ -1,0 +1,17 @@
+{
+  // ── 소설 검수실 설정 파일 ──
+  "name": "novel-review",
+  "main": "src/server.js",
+  "compatibility_date": "2026-11-01",
+  "compatibility_flags": ["nodejs_compat"],
+  "assets": { "directory": "./dist", "binding": "ASSETS" },
+  "ai": { "binding": "AI" },
+  "durable_objects": {
+    "bindings": [{ "name": "NovelDoc", "class_name": "NovelDoc" }]
+  },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["NovelDoc"] }],
+  "vars": {
+    // ▼ 입장 코드(비밀번호). 따옴표 안의 글자를 원하는 코드로 바꾸세요.
+    "ACCESS_CODE": "1234"
+  }
+}
