@@ -377,3 +377,28 @@ kbd { background: #fff; border: 1px solid var(--line); border-radius: 0; font-fa
   .paper { padding: 72px 20px 28px; }
   .topbar { padding: 8px 12px; }
 }
+
+/* 2026-12-10 모바일 정리 + 삼성 인터넷 다크 모드 강제 반전 막기
+   (밝은 화면이라도 color-scheme: dark 로 선언해야 삼성 인터넷이 색을 뒤집지 않음 — 예전 경험 기준) */
+:root { color-scheme: dark; }
+html, body, .view, .paper, .glass, input, textarea, select, button { forced-color-adjust: none; }
+select option { background: #fff; color: #161616; }
+.toolbar > *, .topbar > * { flex-shrink: 0; }
+.topbar .doc-title { flex-shrink: 1; min-width: 0; }
+@media (max-width: 900px) {
+  .topbar { flex-wrap: nowrap; gap: 6px; padding: 6px 8px; margin-bottom: 9px; }
+  .topbar::after { height: 9px; }
+  .topbar .lbl { display: none; }
+  .topbar .btn { padding: 6px 10px; }
+  .doc-title { max-width: none; font-size: 14px; }
+  .toolbar { margin: 0 6px; padding: 4px 6px; gap: 2px; }
+  .workspace { padding: 8px 6px 0; }
+  .paper { padding: 60px 18px 24px; margin-bottom: 20px; }
+  .paper::before { height: 30px; background:
+    radial-gradient(circle at 18px 15px, #ec5f57 5px, transparent 5.5px),
+    radial-gradient(circle at 34px 15px, #f4bd4f 5px, transparent 5.5px),
+    radial-gradient(circle at 50px 15px, #5bc04f 5px, transparent 5.5px), #fafaf8; }
+  .statusbar { padding: 5px 12px 22px; font-size: 11px; line-height: 1.5; }
+  .maker { bottom: 4px; right: 10px; font-size: 10px; }
+  .home-main { padding: 14px 10px 60px; }
+}
