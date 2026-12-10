@@ -402,3 +402,8 @@ select option { background: #fff; color: #161616; }
   .maker { bottom: 4px; right: 10px; font-size: 10px; }
   .home-main { padding: 14px 10px 60px; }
 }
+
+/* 2026-12-10 댓글 카드의 원문/수정 문장이 잘리지 않게 전부 표시 */
+.quote { max-height: none; overflow: visible; white-space: pre-wrap; overflow-wrap: anywhere; }
+.quote.fixq { flex-direction: column; align-items: stretch; gap: 4px; }
+.quote .arrow { line-height: 1; }
