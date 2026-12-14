@@ -279,8 +279,11 @@ function openDoc(id) {
     }
     stripOldBookmarkMarks();
     if (!cur.jumped) { cur.jumped = true; setTimeout(() => { if (cur?.id === id && bookmarkPos(me.name) != null) { goBookmark(me.name); toast("🔖 내 책갈피 위치부터 펼쳤어요."); } }, 400); }
-    // 예전에 쓰다 만 내 댓글 초안 정리
-    comments.forEach((c, cid) => { if (c.get("status") === "draft" && c.get("author") === me.name && Date.now() - c.get("createdAt") > 60000) dropDraft(cid); });
+    // 예전에 쓰다 만 내 댓글 초안 정리 (문서를 처음 열 때 한 번만, 지금 쓰고 있는 칸은 건드리지 않음)
+    if (!cur.cleaned) {
+      cur.cleaned = true;
+      comments.forEach((c, cid) => { if (cid !== composingId && c.get("status") === "draft" && c.get("author") === me.name && Date.now() - c.get("createdAt") > 30 * 60000) dropDraft(cid); });
+    }
   });
   provider.on("status", ({ status }) => {
     const d = $("#connDot");
@@ -488,7 +491,9 @@ function startComment() {
   ed.chain().setMark("comment", { commentId: id }).run();
   showComposer(id, quote);
 }
+let composingId = null;
 function showComposer(id, quote) {
+  composingId = id;
   document.body.classList.add("panel-open");
   $("#composer").innerHTML = `
     <div class="ccard composing">
@@ -514,21 +519,22 @@ function showComposer(id, quote) {
     const fix = fx.value.replace(/\r?\n/g, " ").trim();
     if (!text && !fix) return toast("수정 문장이나 의견 중 하나는 적어 주세요.");
     const c = cur.comments.get(id);
-    if (!c) return;
+    if (!c || !markRanges(id).length) return toast("쓰던 댓글 자리가 사라졌어요. 적은 내용을 복사해 두고, 글을 다시 드래그해서 달아 주세요.");
     if (fix && fix !== quote && !replaceMarked(id, fix)) return toast("본문에서 그 문장을 찾지 못했어요. 상대가 방금 지웠을 수 있어요.");
     cur.ydoc.transact(() => {
       c.set("text", text);
       if (fix && fix !== quote) { c.set("fix", fix); c.set("fixedBy", me.name); }
       c.set("status", "open"); c.set("createdAt", Date.now());
     });
-    $("#composer").innerHTML = "";
+    $("#composer").innerHTML = ""; composingId = null;
     focusComment(id, false);
+    setTimeout(checkVersion, 2000);
     if (fix && fix !== quote) toast("본문을 수정 문장으로 바꿨어요.");
   };
   const keys = (e) => { if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) { e.preventDefault(); ok(); } if (e.key === "Escape") cancel(); };
   ta.onkeydown = keys;
   fx.onkeydown = keys;
-  const cancel = () => { dropDraft(id); $("#composer").innerHTML = ""; };
+  const cancel = () => { dropDraft(id); $("#composer").innerHTML = ""; composingId = null; };
   $("#ccOk").onclick = ok;
   $("#ccCancel").onclick = cancel;
   // AI 추천
@@ -927,6 +933,9 @@ async function checkVersion() {
     const html = await fetch("/", { cache: "no-store" }).then((r) => r.text());
     const m = html.match(/\/assets\/index-[\w-]+\.js/);
     if (m && MY_BUNDLE && MY_BUNDLE !== m[0]) {
+      // 댓글·답글을 쓰는 중이면 다 쓸 때까지 미룸 (쓰던 글이 날아가지 않게)
+      const writing = $("#composer")?.innerHTML.trim() || [...document.querySelectorAll(".reply-input, .modal-input")].some((t) => t.value.trim());
+      if (writing) { if (!checkVersion.told) { checkVersion.told = true; toast("새 버전이 나왔어요. 쓰던 댓글을 등록하면 새로고침할게요."); } return; }
       toast("새 버전이 나와서 새로고침할게요…");
       setTimeout(() => location.reload(), 1500);
     }
