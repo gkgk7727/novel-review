@@ -407,3 +407,8 @@ select option { background: #fff; color: #161616; }
 .quote { max-height: none; overflow: visible; white-space: pre-wrap; overflow-wrap: anywhere; }
 .quote.fixq { flex-direction: column; align-items: stretch; gap: 4px; }
 .quote .arrow { line-height: 1; }
+
+/* 2026-12-14 댓글 작성 칸이 길어지면 그 칸 안에서 스크롤 (AI 추천·긴 원문까지 다 보이게) */
+#composer { flex: 0 1 auto; min-height: 0; max-height: 78%; overflow-y: auto; overscroll-behavior: contain; padding-bottom: 10px; }
+#composer:empty { padding: 0; }
+@media (max-width: 900px) { #composer { max-height: 85%; } }
