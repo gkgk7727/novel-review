@@ -412,3 +412,9 @@ select option { background: #fff; color: #161616; }
 #composer { flex: 0 1 auto; min-height: 0; max-height: 78%; overflow-y: auto; overscroll-behavior: contain; padding-bottom: 10px; }
 #composer:empty { padding: 0; }
 @media (max-width: 900px) { #composer { max-height: 85%; } }
+
+/* 2026-12-14 댓글 고치기 창 */
+.edit-form { display: flex; flex-direction: column; gap: 8px; }
+.edit-form textarea { width: 100%; min-height: 70px; resize: vertical; font-size: 14px; line-height: 1.6; }
+.fix-label.plain { color: var(--ink); }
+.ccard .row { flex-wrap: wrap; }

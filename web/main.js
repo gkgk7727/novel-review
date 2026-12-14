@@ -619,7 +619,7 @@ function firstPos(id) {
 function commentObj(c) {
   return {
     id: c.get("id"), quote: c.get("quote"), author: c.get("author"), color: c.get("color"), text: c.get("text"),
-    createdAt: c.get("createdAt"), status: c.get("status"), fix: c.get("fix"), reverted: c.get("reverted"), resolvedBy: c.get("resolvedBy"), resolvedAt: c.get("resolvedAt"),
+    createdAt: c.get("createdAt"), status: c.get("status"), fix: c.get("fix"), reverted: c.get("reverted"), resolvedBy: c.get("resolvedBy"), resolvedAt: c.get("resolvedAt"), editedAt: c.get("editedAt"),
     replies: c.get("replies")?.toArray() || [],
   };
 }
@@ -651,14 +651,14 @@ function renderComments() {
   $("#commentList").innerHTML = open.length
     ? open.map((o) => `
       <div class="ccard ${o.id === activeComment ? "active" : ""} ${o.pos === Infinity ? "lost" : ""}" data-id="${o.id}">
-        <div class="who"><i style="background:${o.color}"></i>${esc(o.author)}<span class="time">${fmt(o.createdAt)}</span></div>
+        <div class="who"><i style="background:${o.color}"></i>${esc(o.author)}<span class="time">${fmt(o.createdAt)}${o.editedAt ? " · 고침" : ""}</span></div>
         ${quoteHtml(o)}${o.pos === Infinity ? '<span class="tag">본문에서 지워짐</span>' : ""}
         ${o.text ? `<div class="txt">${esc(o.text)}</div>` : ""}
         ${repliesHtml(o)}
         <textarea class="reply-input" data-id="${o.id}" placeholder="답글 달기 (Ctrl+Enter)"></textarea>
         <div class="row">
           ${o.fix && o.pos !== Infinity ? `<button class="btn ghost sm" data-revert="${o.id}" title="본문을 원래 문장으로 되돌림">↩ 원래대로</button>` : ""}
-          ${o.author === me.name ? `<button class="btn ghost sm" data-del="${o.id}">삭제</button>` : ""}
+          ${o.author === me.name ? `<button class="btn ghost sm" data-edit="${o.id}" title="수정 문장·의견 고치기">✏️ 고치기</button><button class="btn ghost sm" data-del="${o.id}">삭제</button>` : ""}
           <button class="btn sm" data-reply="${o.id}">답글</button>
           <button class="btn primary sm" data-done="${o.id}">✓ 완료</button>
         </div>
@@ -666,6 +666,39 @@ function renderComments() {
     : `<div class="empty">열린 댓글이 없어요.<br>본문 글을 드래그하고 <b>Ctrl + Enter</b>를 눌러 보세요.</div>`;
   for (const [id, v] of Object.entries(keep)) { const t = document.querySelector(`.reply-input[data-id="${id}"]`); if (t) t.value = v; }
   if (typing) document.querySelector(`.reply-input[data-id="${typing}"]`)?.focus();
+}
+// 올린 댓글(완료 전) 다시 고치기: 수정 문장과 의견을 바꿀 수 있음
+async function editComment(id) {
+  const c = cur.comments.get(id);
+  if (!c) return;
+  const o = commentObj(c);
+  const res = await modal({
+    title: "✏️ 댓글 고치기",
+    html: `<div class="edit-form">
+      <div class="quote">원래 문장: “${esc(o.quote)}”</div>
+      <label class="fix-label">✏️ 수정 문장 <span>(바꾸면 본문도 같이 바뀌어요 · 비우면 본문이 원래 문장으로 돌아가요)</span></label>
+      <textarea id="editFix" class="fix-input" placeholder="바꿀 문장 (선택)">${esc(o.fix || "")}</textarea>
+      <label class="fix-label plain">💬 의견</label>
+      <textarea id="editText" placeholder="고칠 점이나 의견">${esc(o.text || "")}</textarea>
+    </div>`,
+    buttons: [{ label: "취소", cls: "ghost", ret: null }, { label: "저장", cls: "primary", value: (box) => ({ fix: box.querySelector("#editFix").value.replace(/\r?\n/g, " ").trim(), text: box.querySelector("#editText").value.trim() }) }],
+  });
+  if (!res) return;
+  const c2 = cur.comments.get(id);
+  if (!c2) return toast("그 사이 댓글이 지워졌어요.");
+  const quote = c2.get("quote"), oldFix = c2.get("fix") || "";
+  const fix = res.fix === quote ? "" : res.fix;
+  if (!fix && !res.text) return toast("수정 문장이나 의견 중 하나는 남겨 주세요.");
+  if (fix !== oldFix) {
+    if (!markRanges(id).length) return toast("본문에서 그 구간을 찾지 못했어요. 본문이 지워졌을 수 있어요.");
+    replaceMarked(id, fix || quote);
+  }
+  cur.ydoc.transact(() => {
+    c2.set("text", res.text);
+    if (fix) { c2.set("fix", fix); c2.set("fixedBy", me.name); } else { c2.delete("fix"); c2.delete("fixedBy"); }
+    c2.set("editedAt", Date.now());
+  });
+  toast(fix !== oldFix ? (fix ? "고쳤어요. 본문도 새 문장으로 바꿨어요." : "고쳤어요. 본문은 원래 문장으로 돌려놨어요.") : "고쳤어요.");
 }
 function addReply(id) {
   const ta = document.querySelector(`.reply-input[data-id="${id}"]`);
@@ -684,6 +717,7 @@ $("#commentList").onclick = async (e) => {
     cur.ydoc.transact(() => { c.delete("fix"); c.delete("fixedBy"); });
     return toast("원래 문장으로 되돌렸어요.");
   }
+  if (t.dataset.edit) return editComment(t.dataset.edit);
   if (t.dataset.done) {
     const c = cur.comments.get(t.dataset.done);
     cur.ydoc.transact(() => { c.set("status", "resolved"); c.set("resolvedBy", me.name); c.set("resolvedAt", Date.now()); });
