@@ -11,6 +11,7 @@ import TextAlign from "@tiptap/extension-text-align";
 import { ySyncPluginKey, absolutePositionToRelativePosition, relativePositionToAbsolutePosition } from "@tiptap/y-tiptap";
 import { Plugin, PluginKey } from "@tiptap/pm/state";
 import { Decoration, DecorationSet } from "@tiptap/pm/view";
+import { Slice } from "@tiptap/pm/model";
 import { marked } from "marked";
 import TurndownService from "turndown";
 
@@ -509,7 +510,7 @@ function showComposer(id, quote) {
         <div id="aiList"></div>
       </div>
       <textarea id="newComment" placeholder="고칠 점이나 의견 (Ctrl+Enter로 등록)"></textarea>
-      <div class="row"><button class="btn ghost sm" id="ccCancel">취소</button><button class="btn primary sm" id="ccOk">등록</button></div>
+      <div class="row"><button class="btn ghost sm" id="ccCancel">취소</button><button class="btn sm del-req" id="ccDel" title="이 구간을 본문에서 지우자고 요청 (상대가 동의하면 지워져요)">🗑 삭제 요청</button><button class="btn primary sm" id="ccOk">등록</button></div>
     </div>`;
   const ta = $("#newComment");
   const fx = $("#newFix");
@@ -536,6 +537,18 @@ function showComposer(id, quote) {
   fx.onkeydown = keys;
   const cancel = () => { dropDraft(id); $("#composer").innerHTML = ""; composingId = null; };
   $("#ccOk").onclick = ok;
+  $("#ccDel").onclick = () => {
+    const c = cur.comments.get(id);
+    if (!c || !markRanges(id).length) return toast("쓰던 댓글 자리가 사라졌어요. 글을 다시 드래그해서 달아 주세요.");
+    cur.ydoc.transact(() => {
+      c.set("kind", "delete"); c.set("text", ta.value.trim());
+      c.set("status", "open"); c.set("createdAt", Date.now());
+    });
+    $("#composer").innerHTML = ""; composingId = null;
+    focusComment(id, false);
+    toast("🗑 삭제 요청을 올렸어요. 상대가 동의하면 본문에서 지워져요.");
+    setTimeout(checkVersion, 2000);
+  };
   $("#ccCancel").onclick = cancel;
   // AI 추천
   const box = $("#composer .ai-box");
@@ -586,6 +599,7 @@ function replaceMarked(id, newText) {
   return true;
 }
 function quoteHtml(o) {
+  if (o.kind === "delete") return `<div class="quote delq"><span class="del-tag">🗑 삭제 요청</span><span class="old">${esc(o.delText || o.quote)}</span></div>`;
   if (o.fix) return `<div class="quote fixq"><span class="old">${esc(o.quote)}</span><span class="arrow">→</span><span class="new">${esc(o.fix)}</span></div>`;
   return `<div class="quote">“${esc(o.quote)}”</div>`;
 }
@@ -619,7 +633,7 @@ function firstPos(id) {
 function commentObj(c) {
   return {
     id: c.get("id"), quote: c.get("quote"), author: c.get("author"), color: c.get("color"), text: c.get("text"),
-    createdAt: c.get("createdAt"), status: c.get("status"), fix: c.get("fix"), reverted: c.get("reverted"), resolvedBy: c.get("resolvedBy"), resolvedAt: c.get("resolvedAt"), editedAt: c.get("editedAt"),
+    createdAt: c.get("createdAt"), status: c.get("status"), fix: c.get("fix"), reverted: c.get("reverted"), resolvedBy: c.get("resolvedBy"), resolvedAt: c.get("resolvedAt"), editedAt: c.get("editedAt"), kind: c.get("kind"), deleted: c.get("deleted"), deletedBy: c.get("deletedBy"), deletedAt: c.get("deletedAt"), delText: c.get("delText"), rejected: c.get("rejected"), restoredBy: c.get("restoredBy"), restoredAt: c.get("restoredAt"),
     replies: c.get("replies")?.toArray() || [],
   };
 }
@@ -639,7 +653,9 @@ function renderComments() {
   // 본문 형광 표시: 열린 댓글과 내가 쓰는 중인 댓글만
   const css = all
     .filter((o) => o.status === "open" || (o.status === "draft" && o.author === me.name))
-    .map((o) => `.ProseMirror span[data-comment-id="${o.id}"]{background:${o.id === activeComment ? "rgba(255,196,0,.6)" : "rgba(255,214,0,.32)"};border-bottom:2px solid ${o.color || "#f5b400"};cursor:pointer}`)
+    .map((o) => o.kind === "delete" && o.status === "open"
+      ? `.ProseMirror span[data-comment-id="${o.id}"]{background:${o.id === activeComment ? "rgba(220,60,50,.28)" : "rgba(220,60,50,.12)"};text-decoration:line-through 2px #c8403a;cursor:pointer}`
+      : `.ProseMirror span[data-comment-id="${o.id}"]{background:${o.id === activeComment ? "rgba(255,196,0,.6)" : "rgba(255,214,0,.32)"};border-bottom:2px solid ${o.color || "#f5b400"};cursor:pointer}`)
     .join("\n");
   let st = $("#cstyle");
   if (!st) { st = document.createElement("style"); st.id = "cstyle"; document.head.appendChild(st); }
@@ -657,15 +673,64 @@ function renderComments() {
         ${repliesHtml(o)}
         <textarea class="reply-input" data-id="${o.id}" placeholder="답글 달기 (Ctrl+Enter)"></textarea>
         <div class="row">
+          ${o.kind === "delete" ? (o.author === me.name
+            ? `<span class="hint">상대의 동의를 기다리는 중</span><button class="btn ghost sm" data-del="${o.id}">요청 취소</button><button class="btn sm" data-reply="${o.id}">답글</button>`
+            : `<button class="btn sm" data-reply="${o.id}">답글</button><button class="btn ghost sm" data-reject="${o.id}">✕ 거절</button><button class="btn sm del-ok" data-agree="${o.id}">🗑 삭제 동의</button>`) : `
           ${o.fix && o.pos !== Infinity ? `<button class="btn ghost sm" data-revert="${o.id}" title="본문을 원래 문장으로 되돌림">↩ 원래대로</button>` : ""}
           ${o.author === me.name ? `<button class="btn ghost sm" data-edit="${o.id}" title="수정 문장·의견 고치기">✏️ 고치기</button><button class="btn ghost sm" data-del="${o.id}">삭제</button>` : ""}
           <button class="btn sm" data-reply="${o.id}">답글</button>
-          <button class="btn primary sm" data-done="${o.id}">✓ 완료</button>
+          <button class="btn primary sm" data-done="${o.id}">✓ 완료</button>`}
         </div>
       </div>`).join("")
     : `<div class="empty">열린 댓글이 없어요.<br>본문 글을 드래그하고 <b>Ctrl + Enter</b>를 눌러 보세요.</div>`;
   for (const [id, v] of Object.entries(keep)) { const t = document.querySelector(`.reply-input[data-id="${id}"]`); if (t) t.value = v; }
   if (typing) document.querySelector(`.reply-input[data-id="${typing}"]`)?.focus();
+}
+// 삭제 요청에 동의: 본문에서 그 구간을 지우고, 되살릴 수 있게 원래 내용과 자리를 기록
+async function agreeDelete(id) {
+  const c = cur.comments.get(id);
+  if (!c) return;
+  const ranges = markRanges(id);
+  if (!ranges.length) return toast("본문에서 그 구간을 찾지 못했어요. 이미 지워졌을 수 있어요.");
+  if (!(await confirmBox("삭제 동의", "이 구간을 본문에서 지울까요? (완료 기록에서 되살릴 수 있어요)", "지우기"))) return;
+  const r2 = markRanges(id);
+  if (!r2.length) return toast("본문에서 그 구간을 찾지 못했어요.");
+  const ed = cur.editor, y = ysync();
+  const from = r2[0].from, to = r2[r2.length - 1].to;
+  const slice = ed.state.doc.slice(from, to);
+  const delText = ed.state.doc.textBetween(from, to, "\n");
+  let rel = null;
+  try { if (y) rel = Y.relativePositionToJSON(absolutePositionToRelativePosition(to, y.type, y.binding.mapping)); } catch {}
+  ed.view.dispatch(ed.state.tr.delete(from, to));
+  cur.ydoc.transact(() => {
+    c.set("deleted", true); c.set("deletedBy", me.name); c.set("deletedAt", Date.now());
+    c.set("delText", delText); c.set("delSlice", JSON.stringify(slice.toJSON())); if (rel) c.set("delRel", rel);
+    c.set("status", "resolved"); c.set("resolvedBy", me.name); c.set("resolvedAt", Date.now());
+  });
+  if (activeComment === id) activeComment = null;
+  toast("🗑 본문에서 지웠어요. 「🗂 완료 기록」에 남아 있어요.");
+}
+// 지운 구간 되살리기 (지웠던 자리에 다시 넣음)
+function restoreDeleted(id) {
+  const c = cur.comments.get(id);
+  if (!c || !c.get("deleted")) return false;
+  const ed = cur.editor, y = ysync();
+  let pos = null;
+  try {
+    const rel = c.get("delRel");
+    if (rel && y) pos = relativePositionToAbsolutePosition(cur.ydoc, y.type, Y.createRelativePositionFromJSON(rel), y.binding.mapping);
+  } catch {}
+  if (pos == null) { toast("원래 자리를 찾지 못했어요. 기록의 글을 복사해서 직접 붙여 주세요."); return false; }
+  pos = Math.max(0, Math.min(pos, ed.state.doc.content.size));
+  try {
+    const slice = Slice.fromJSON(ed.schema, JSON.parse(c.get("delSlice")));
+    ed.view.dispatch(ed.state.tr.replace(pos, pos, slice));
+  } catch {
+    try { ed.view.dispatch(ed.state.tr.insertText(c.get("delText") || "", pos)); }
+    catch { toast("되살리지 못했어요. 기록의 글을 복사해서 직접 붙여 주세요."); return false; }
+  }
+  cur.ydoc.transact(() => { c.set("deleted", false); c.set("restoredBy", me.name); c.set("restoredAt", Date.now()); });
+  return true;
 }
 // 올린 댓글(완료 전) 다시 고치기: 수정 문장과 의견을 바꿀 수 있음
 async function editComment(id) {
@@ -718,6 +783,14 @@ $("#commentList").onclick = async (e) => {
     return toast("원래 문장으로 되돌렸어요.");
   }
   if (t.dataset.edit) return editComment(t.dataset.edit);
+  if (t.dataset.agree) return agreeDelete(t.dataset.agree);
+  if (t.dataset.reject) {
+    const c = cur.comments.get(t.dataset.reject);
+    if (!c || !(await confirmBox("삭제 요청 거절", "이 구간은 지우지 않고 그대로 둘까요? (완료 기록에 '거절'로 남아요)", "거절"))) return;
+    cur.ydoc.transact(() => { c.set("rejected", true); c.set("status", "resolved"); c.set("resolvedBy", me.name); c.set("resolvedAt", Date.now()); });
+    if (activeComment === t.dataset.reject) activeComment = null;
+    return toast("삭제 요청을 거절했어요. 본문은 그대로예요.");
+  }
   if (t.dataset.done) {
     const c = cur.comments.get(t.dataset.done);
     cur.ydoc.transact(() => { c.set("status", "resolved"); c.set("resolvedBy", me.name); c.set("resolvedAt", Date.now()); });
@@ -880,17 +953,25 @@ $("#logBtn").onclick = () => {
           ${quoteHtml(o)}
           ${o.text ? `<div class="txt">${esc(o.text)}</div>` : ""}
           ${repliesHtml({ ...o, status: "resolved" })}
-          <div class="done-by">✓ ${esc(o.resolvedBy)} 님이 완료 · ${fmt(o.resolvedAt)}
-          <button class="btn ghost sm" data-reopen="${o.id}">다시 열기</button></div>
+          ${o.kind === "delete" && (o.deleted || o.restoredBy)
+            ? `<div class="done-by del">🗑 ${esc(o.deletedBy)} 님이 동의해서 본문에서 지움 · ${fmt(o.deletedAt)}
+               ${o.deleted ? `<button class="btn ghost sm" data-restore="${o.id}">↩ 되살리기</button>` : ""}</div>
+               ${o.restoredBy ? `<div class="done-by">↩ ${esc(o.restoredBy)} 님이 되살림 · ${fmt(o.restoredAt)}</div>` : ""}`
+            : `<div class="done-by">${o.rejected ? `✕ ${esc(o.resolvedBy)} 님이 삭제 요청 거절` : `✓ ${esc(o.resolvedBy)} 님이 완료`} · ${fmt(o.resolvedAt)}
+          <button class="btn ghost sm" data-reopen="${o.id}">다시 열기</button></div>`}
         </div>`).join("")}</div>`
       : `<p class="empty">아직 완료한 댓글이 없어요.</p>`,
     buttons: [{ label: "닫기", cls: "primary" }],
   });
   $(".log-list")?.addEventListener("click", (e) => {
+    if (e.target.dataset.restore) {
+      if (restoreDeleted(e.target.dataset.restore)) { e.target.remove(); toast("↩ 지웠던 글을 원래 자리에 되살렸어요."); }
+      return;
+    }
     const id = e.target.dataset.reopen;
     if (!id) return;
     const c = cur.comments.get(id);
-    cur.ydoc.transact(() => { c.set("status", "open"); c.delete("resolvedBy"); c.delete("resolvedAt"); });
+    cur.ydoc.transact(() => { c.set("status", "open"); c.delete("resolvedBy"); c.delete("resolvedAt"); c.delete("rejected"); });
     e.target.closest(".ccard").remove();
     toast("댓글을 다시 열었어요.");
   });
