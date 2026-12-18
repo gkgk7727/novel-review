@@ -99,10 +99,20 @@
     <div class="grow"></div>
     <select id="allJump" title="회차로 건너뛰기"></select>
     <button id="allReload" class="btn sm" title="최신 내용으로 다시 불러오기">↻</button>
+    <button id="allLogBtn" class="btn sm" title="완료 기록">🗂<span class="lbl"> 완료 기록</span></button>
+    <button id="allPanelToggle" class="btn sm only-mobile">💬 <span id="allCountM">0</span></button>
   </header>
   <div class="workspace">
     <div id="allScroll" class="paper-scroll"><div class="paper all-paper"><div id="allBody" class="ProseMirror all-body"></div></div></div>
+    <aside id="allPanel" class="panel glass">
+      <div class="panel-head">
+        <span>💬 열린 댓글 <b id="allCount">0</b></span>
+        <span class="hint">글을 드래그하면 [댓글 달기]</span>
+      </div>
+      <div id="allList" class="comment-list"></div>
+    </aside>
   </div>
+  <button id="allCmt" class="btn primary all-cmt hidden">💬 여기에 댓글 달기</button>
   <div id="allStatus" class="statusbar"></div>
 </section>
 

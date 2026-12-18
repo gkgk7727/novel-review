@@ -454,3 +454,9 @@ select option { background: #fff; color: #161616; }
   .chap-nav:not(.hidden) { order: 10; flex: 1 0 100%; }
   .chap-nav select { flex: 1; max-width: none; }
 }
+
+/* 2026-12-18 전체 보기 댓글 창 */
+.ch-tag { font-family: var(--mono); font-size: 11px; color: var(--muted); border-bottom: 1px dashed var(--soft); padding-bottom: 4px; }
+.all-cmt { position: fixed; left: 50%; bottom: 46px; transform: translateX(-50%); z-index: 45; box-shadow: 4px 4px 0 rgba(0,0,0,.15); }
+.ccard textarea.a-reply { width: 100%; min-height: 54px; resize: vertical; font-size: 13px; }
+.all-body span.flash-p { animation: bmflash 1.6s ease; }

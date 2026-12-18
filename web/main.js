@@ -9,7 +9,7 @@ import CollaborationCaret from "@tiptap/extension-collaboration-caret";
 import { TextStyle, Color, BackgroundColor, FontSize } from "@tiptap/extension-text-style";
 import TextAlign from "@tiptap/extension-text-align";
 import { ySyncPluginKey, absolutePositionToRelativePosition, relativePositionToAbsolutePosition, prosemirrorToYXmlFragment, yXmlFragmentToProseMirrorRootNode } from "@tiptap/y-tiptap";
-import { Plugin, PluginKey } from "@tiptap/pm/state";
+import { Plugin, PluginKey, TextSelection } from "@tiptap/pm/state";
 import { Decoration, DecorationSet } from "@tiptap/pm/view";
 import { Slice, DOMSerializer } from "@tiptap/pm/model";
 import { marked } from "marked";
@@ -291,7 +291,7 @@ function openDoc(id) {
       const pj = pendingJump?.id === id ? pendingJump : null; pendingJump = null;
       setTimeout(() => {
         if (cur?.id !== id) return;
-        if (pj) return jumpToPara(pj.para, pj.comment);
+        if (pj) return jumpToPara(pj.para, pj.comment, pj);
         if (bookmarkPos(me.name) != null) { goBookmark(me.name); toast("🔖 내 책갈피 위치부터 펼쳤어요."); }
       }, 400);
     }
@@ -1118,17 +1118,38 @@ function topVisiblePara() {
   const i = kids.findIndex((el) => el.getBoundingClientRect().bottom > (box?.top || 0) + 10);
   return Math.max(0, i);
 }
-function jumpToPara(para, commentId) {
+function jumpToPara(para, commentId, pj = {}) {
   const el = $("#editor .ProseMirror")?.children[para];
   if (el) { scrollInside(el, "center"); el.classList.add("flash-p"); setTimeout(() => el.classList.remove("flash-p"), 1600); }
-  if (commentId && cur.comments.get(commentId)?.get("status") === "open") focusComment(commentId, false);
+  if (pj.action === "comment" && pj.end > pj.start) {
+    // 전체 보기에서 드래그한 곳을 그대로 골라서 댓글 창 열기
+    const doc = cur.editor.state.doc;
+    if (para < doc.childCount) {
+      let base = 0; for (let i = 0; i < para; i++) base += doc.child(i).nodeSize;
+      const size = doc.child(para).content.size;
+      const from = base + 1 + Math.min(pj.start, size), to = base + 1 + Math.min(pj.end, size);
+      cur.editor.view.dispatch(cur.editor.state.tr.setSelection(TextSelection.create(doc, from, to)));
+      startComment();
+    }
+    return;
+  }
+  if (pj.action === "restore") { if (restoreDeleted(commentId)) toast("↩ 지웠던 글을 원래 자리에 되살렸어요."); return; }
+  if (commentId && cur.comments.get(commentId)?.get("status") === "open") {
+    focusComment(commentId, false);
+    const sel = { agree: "data-agree", revert: "data-revert", edit: "data-edit" }[pj.action];
+    if (sel) setTimeout(() => document.querySelector(`#commentList [${sel}="${commentId}"]`)?.click(), 300);
+  }
 }
 let allSchema = null, allReturn = null, allLoadId = 0;
 let allConns = []; // 실시간 연결 (전체 보기 화면을 떠나면 끊음)
+let allChaps = new Map(); // 회차 id → { d, yd, idx }
+let allActive = null;
 function closeAll() {
   allLoadId++;
   allConns.forEach(({ pv, yd }) => { try { pv.destroy(); yd.destroy(); } catch {} });
   allConns = [];
+  allChaps = new Map();
+  $("#allCmt")?.classList.add("hidden");
 }
 async function openAll(fromId) {
   closeAll();
@@ -1175,6 +1196,7 @@ async function openAll(fromId) {
           : `.all-body span[data-comment-id="${cid}"]{background:rgba(255,214,0,.32);border-bottom:2px solid ${c.get("color") || "#f5b400"}}`);
       });
       cssBy.set(d.id, css.join("\n")); applyCss();
+      scheduleAllPanel();
     } catch (err) { console.error(err); sec.innerHTML = `<div class="all-wait">${esc(d.title)}: 불러오지 못했어요 (↻ 다시 불러오기)</div>`; }
   };
   const loadOne = async (d) => {
@@ -1182,6 +1204,7 @@ async function openAll(fromId) {
     const pv = new YProvider(location.host, d.id, yd, { party: PARTY, protocol: PROTO, params: { code: me.code } });
     if (myLoad !== allLoadId) { pv.destroy(); yd.destroy(); return; }
     allConns.push({ pv, yd });
+    allChaps.set(d.id, { d, yd, idx: list.indexOf(d) });
     await new Promise((res) => { const t = setTimeout(res, 15000); pv.on("synced", (ok) => { if (ok) { clearTimeout(t); res(); } }); });
     if (myLoad !== allLoadId) return;
     render(d, yd);
@@ -1189,6 +1212,7 @@ async function openAll(fromId) {
     // 회차에서 고치면 바로 다시 그림 (실시간)
     let t = null;
     yd.on("update", () => { clearTimeout(t); t = setTimeout(() => { if (myLoad === allLoadId) render(d, yd); }, 700); });
+    yd.getMap("comments").observeDeep(() => scheduleAllPanel());
   };
   // 돌아온 회차를 먼저 불러와서 보던 자리로
   await loadOne(list.find((d) => d.id === startId));
@@ -1203,7 +1227,164 @@ async function openAll(fromId) {
     if (myLoad !== allLoadId) return;
   }
 }
+/* 전체 보기의 댓글 창: 모든 회차의 열린 댓글을 한곳에서 */
+let allPanelT = null;
+function scheduleAllPanel() { clearTimeout(allPanelT); allPanelT = setTimeout(renderAllPanel, 250); }
+function allComment(ch, id) { return allChaps.get(ch)?.yd.getMap("comments").get(id); }
+function renderAllPanel() {
+  if ($("#allView").classList.contains("hidden")) return;
+  const order = new Map();
+  $("#allBody").querySelectorAll("span[data-comment-id]").forEach((s, i) => { if (!order.has(s.dataset.commentId)) order.set(s.dataset.commentId, i); });
+  const open = [];
+  allChaps.forEach(({ d, yd, idx }) => yd.getMap("comments").forEach((c) => {
+    if (c.get("status") !== "open") return;
+    const o = commentObj(c);
+    open.push({ ...o, ch: d.id, chTitle: d.title, idx, ord: order.get(o.id) ?? 1e9 });
+  }));
+  open.sort((a, b) => a.idx - b.idx || a.ord - b.ord);
+  $("#allCount").textContent = open.length; $("#allCountM").textContent = open.length;
+  const keep = {}; let typing = null;
+  document.querySelectorAll(".a-reply").forEach((t) => { if (t.value) keep[t.dataset.id] = t.value; if (t === document.activeElement) typing = t.dataset.id; });
+  $("#allList").innerHTML = open.length ? open.map((o) => {
+    const at = `data-ch="${o.ch}" data-cid="${o.id}"`;
+    const btns = o.kind === "delete"
+      ? (o.author === me.name
+        ? `<span class="hint">상대의 동의를 기다리는 중</span><button class="btn ghost sm" data-a="del" ${at}>요청 취소</button><button class="btn sm" data-a="reply" ${at}>답글</button>`
+        : `<button class="btn sm" data-a="reply" ${at}>답글</button><button class="btn ghost sm" data-a="reject" ${at}>✕ 거절</button><button class="btn sm del-ok" data-a="agree" ${at} title="본문을 지우는 일이라 그 회차로 가서 처리해요">🗑 삭제 동의 ↗</button>`)
+      : `${o.fix ? `<button class="btn ghost sm" data-a="revert" ${at} title="그 회차로 가서 되돌려요">↩ 원래대로 ↗</button>` : ""}
+         ${o.author === me.name ? `<button class="btn ghost sm" data-a="edit" ${at}>✏️ 고치기</button><button class="btn ghost sm" data-a="del" ${at}>삭제</button>` : ""}
+         <button class="btn sm" data-a="reply" ${at}>답글</button><button class="btn primary sm" data-a="done" ${at}>✓ 완료</button>`;
+    return `<div class="ccard ${o.id === allActive ? "active" : ""}" ${at}>
+      <div class="ch-tag">${esc(o.chTitle)}</div>
+      <div class="who"><i style="background:${o.color}"></i>${esc(o.author)}<span class="time">${fmt(o.createdAt)}${o.editedAt ? " · 고침" : ""}</span></div>
+      ${quoteHtml(o)}
+      ${o.text ? `<div class="txt">${esc(o.text)}</div>` : ""}
+      ${o.replies.map((r) => `<div class="reply"><div class="who"><i style="background:${r.color}"></i>${esc(r.author)}<span class="time">${fmt(r.createdAt)}</span>
+        ${r.author === me.name ? `<button class="x" data-a="delreply" data-rid="${r.id}" ${at} title="내 답글 지우기">✕</button>` : ""}</div><div class="txt">${esc(r.text)}</div></div>`).join("")}
+      <textarea class="a-reply" data-id="${o.id}" ${at} placeholder="답글 달기 (Ctrl+Enter)"></textarea>
+      <div class="row">${btns}</div>
+    </div>`;
+  }).join("") : `<div class="empty">열린 댓글이 없어요.<br>본문을 드래그하고 [💬 여기에 댓글 달기]를 눌러 보세요.</div>`;
+  for (const [id, v] of Object.entries(keep)) { const t = document.querySelector(`.a-reply[data-id="${id}"]`); if (t) t.value = v; }
+  if (typing) document.querySelector(`.a-reply[data-id="${typing}"]`)?.focus();
+}
+function allJump(ch, cid, action) {
+  const span = $("#allBody").querySelector(`span[data-comment-id="${cid}"]`);
+  const sec = $("#allBody").querySelector(`section[data-id="${ch}"]`);
+  let el = span; while (el && el.parentElement !== sec) el = el.parentElement;
+  allReturn = null;
+  pendingJump = { id: ch, para: +(el?.dataset.para || 0), comment: cid, action };
+  location.hash = "#/doc/" + ch;
+}
+function allAddReply(ch, cid) {
+  const ta = document.querySelector(`.a-reply[data-id="${cid}"]`);
+  const text = ta?.value.trim();
+  if (!text) return toast("답글 내용을 적어 주세요.");
+  ta.value = "";
+  allComment(ch, cid)?.get("replies").push([{ id: uid(), author: me.name, color: me.color, text, createdAt: Date.now() }]);
+}
+$("#allList").onclick = async (e) => {
+  const t = e.target.closest("[data-a]");
+  const card = e.target.closest(".ccard");
+  if (!t) {
+    if (!card || e.target.closest("textarea")) return;
+    allActive = card.dataset.cid; renderAllPanel();
+    const span = $("#allBody").querySelector(`span[data-comment-id="${card.dataset.cid}"]`);
+    if (span) { scrollInside(span, "center"); span.classList.add("flash-p"); setTimeout(() => span.classList.remove("flash-p"), 1600); }
+    return;
+  }
+  const { ch, cid } = t.dataset, a = t.dataset.a, c = allComment(ch, cid), yd = allChaps.get(ch)?.yd;
+  if (!c || !yd) return;
+  if (a === "reply") return allAddReply(ch, cid);
+  if (a === "done") { yd.transact(() => { c.set("status", "resolved"); c.set("resolvedBy", me.name); c.set("resolvedAt", Date.now()); }); return toast("완료 처리했어요. 「🗂 완료 기록」에서 다시 볼 수 있어요."); }
+  if (a === "reject") {
+    if (!(await confirmBox("삭제 요청 거절", "이 구간은 지우지 않고 그대로 둘까요? (완료 기록에 '거절'로 남아요)", "거절"))) return;
+    yd.transact(() => { c.set("rejected", true); c.set("status", "resolved"); c.set("resolvedBy", me.name); c.set("resolvedAt", Date.now()); });
+    return toast("삭제 요청을 거절했어요. 본문은 그대로예요.");
+  }
+  if (a === "del") {
+    if (!(await confirmBox("댓글 삭제", "이 댓글을 완전히 지울까요? (완료 기록에도 남지 않아요)", "삭제"))) return;
+    yd.getMap("comments").delete(cid); return;
+  }
+  if (a === "delreply") { const arr = c.get("replies"); const i = arr.toArray().findIndex((r) => r.id === t.dataset.rid); if (i >= 0) arr.delete(i, 1); return; }
+  if (a === "edit") {
+    const o = commentObj(c);
+    const res = await modal({
+      title: "✏️ 댓글 고치기",
+      html: `<div class="edit-form"><div class="quote">“${esc(o.quote)}”</div>
+        ${o.fix ? `<div class="hint">수정 문장은 본문을 바꾸는 일이라 [그 회차에서 고치기]로 해 주세요.</div>` : ""}
+        <label class="fix-label plain">💬 의견</label><textarea id="editText">${esc(o.text || "")}</textarea></div>`,
+      buttons: [{ label: "취소", cls: "ghost", ret: null }, { label: "그 회차에서 고치기 ↗", ret: "go" }, { label: "저장", cls: "primary", value: (box) => ({ text: box.querySelector("#editText").value.trim() }) }],
+    });
+    if (res === "go") return allJump(ch, cid, "edit");
+    if (!res) return;
+    if (!res.text && !o.fix) return toast("의견을 적어 주세요.");
+    yd.transact(() => { c.set("text", res.text); c.set("editedAt", Date.now()); });
+    return toast("고쳤어요.");
+  }
+  if (a === "agree" || a === "revert") return allJump(ch, cid, a);
+};
+$("#allList").onkeydown = (e) => {
+  if (e.target.classList.contains("a-reply") && e.key === "Enter" && (e.ctrlKey || e.metaKey)) { e.preventDefault(); allAddReply(e.target.dataset.ch, e.target.dataset.cid); }
+};
+$("#allPanelToggle").onclick = () => document.body.classList.toggle("panel-open");
+// 전체 보기에서 글을 드래그하면 [댓글 달기] 버튼 → 그 회차 같은 자리로 가서 댓글 창 열기
+function allSelInfo() {
+  const sel = getSelection();
+  if (!sel || sel.isCollapsed || !sel.rangeCount) return null;
+  const r = sel.getRangeAt(0);
+  const body = $("#allBody");
+  if (!body.contains(r.startContainer)) return null;
+  let el = r.startContainer.nodeType === 3 ? r.startContainer.parentElement : r.startContainer;
+  while (el && el.parentElement && !el.parentElement.classList?.contains("all-ch")) el = el.parentElement;
+  if (!el?.parentElement) return null;
+  const sec = el.parentElement;
+  const pre = document.createRange(); pre.setStart(el, 0); pre.setEnd(r.startContainer, r.startOffset);
+  const start = pre.toString().length;
+  const end = el.contains(r.endContainer) ? (() => { const q = document.createRange(); q.setStart(el, 0); q.setEnd(r.endContainer, r.endOffset); return q.toString().length; })() : el.textContent.length;
+  return { id: sec.dataset.id, para: +el.dataset.para, start, end };
+}
+document.addEventListener("selectionchange", () => {
+  if ($("#allView").classList.contains("hidden")) return;
+  $("#allCmt").classList.toggle("hidden", !allSelInfo());
+});
+$("#allCmt").onmousedown = (e) => e.preventDefault();
+$("#allCmt").onclick = () => {
+  const info = allSelInfo();
+  if (!info) return;
+  pendingJump = { ...info, action: "comment" };
+  location.hash = "#/doc/" + info.id;
+};
+$("#allLogBtn").onclick = () => {
+  const done = [];
+  allChaps.forEach(({ d, yd, idx }) => yd.getMap("comments").forEach((c) => { if (c.get("status") === "resolved") done.push({ ...commentObj(c), ch: d.id, chTitle: d.title, idx }); }));
+  done.sort((a, b) => b.resolvedAt - a.resolvedAt);
+  modal({
+    title: `🗂 완료 기록 · 전체 회차 (${done.length}개)`,
+    html: done.length ? `<div class="log-list">${done.map((o) => {
+      const at = `data-ch="${o.ch}" data-cid="${o.id}"`;
+      return `<div class="ccard log"><div class="ch-tag">${esc(o.chTitle)}</div>
+        <div class="who"><i style="background:${o.color}"></i>${esc(o.author)}<span class="time">${fmt(o.createdAt)}</span></div>
+        ${quoteHtml(o)}${o.text ? `<div class="txt">${esc(o.text)}</div>` : ""}
+        ${o.replies.map((r) => `<div class="reply"><div class="who"><i style="background:${r.color}"></i>${esc(r.author)}<span class="time">${fmt(r.createdAt)}</span></div><div class="txt">${esc(r.text)}</div></div>`).join("")}
+        ${o.kind === "delete" && (o.deleted || o.restoredBy)
+          ? `<div class="done-by del">🗑 ${esc(o.deletedBy)} 님이 동의해서 본문에서 지움 · ${fmt(o.deletedAt)}${o.deleted ? ` <button class="btn ghost sm" data-l="restore" ${at}>↩ 되살리기 ↗</button>` : ""}</div>${o.restoredBy ? `<div class="done-by">↩ ${esc(o.restoredBy)} 님이 되살림 · ${fmt(o.restoredAt)}</div>` : ""}`
+          : `<div class="done-by">${o.rejected ? `✕ ${esc(o.resolvedBy)} 님이 삭제 요청 거절` : `✓ ${esc(o.resolvedBy)} 님이 완료`} · ${fmt(o.resolvedAt)} <button class="btn ghost sm" data-l="reopen" ${at}>다시 열기</button></div>`}
+      </div>`; }).join("")}</div>` : `<p class="empty">아직 완료한 댓글이 없어요.</p>`,
+    buttons: [{ label: "닫기", cls: "primary" }],
+  });
+  $(".log-list")?.addEventListener("click", (e) => {
+    const t = e.target.closest("[data-l]"); if (!t) return;
+    const { ch, cid } = t.dataset, c = allComment(ch, cid), yd = allChaps.get(ch)?.yd;
+    if (!c) return;
+    if (t.dataset.l === "reopen") {
+      yd.transact(() => { c.set("status", "open"); c.delete("resolvedBy"); c.delete("resolvedAt"); c.delete("rejected"); });
+      t.closest(".ccard").remove(); toast("댓글을 다시 열었어요.");
+    } else if (t.dataset.l === "restore") { $("#modal").classList.add("hidden"); allJump(ch, cid, "restore"); }
+  });
+};
 $("#allBody").onclick = (e) => {
+  if (!getSelection().isCollapsed) return; // 드래그 중엔 이동하지 않음
   const sec = e.target.closest("section.all-ch");
   if (!sec) return;
   let el = e.target; while (el && el.parentElement !== sec) el = el.parentElement;
@@ -1316,7 +1497,7 @@ async function checkVersion() {
     const m = html.match(/\/assets\/index-[\w-]+\.js/);
     if (m && MY_BUNDLE && MY_BUNDLE !== m[0]) {
       // 댓글·답글을 쓰는 중이면 다 쓸 때까지 미룸 (쓰던 글이 날아가지 않게)
-      const writing = $("#composer")?.innerHTML.trim() || [...document.querySelectorAll(".reply-input, .modal-input")].some((t) => t.value.trim());
+      const writing = $("#composer")?.innerHTML.trim() || [...document.querySelectorAll(".reply-input, .a-reply, .modal-input, .modal-box textarea")].some((t) => t.value.trim());
       if (writing) { if (!checkVersion.told) { checkVersion.told = true; toast("새 버전이 나왔어요. 쓰던 댓글을 등록하면 새로고침할게요."); } return; }
       toast("새 버전이 나와서 새로고침할게요…");
       setTimeout(() => location.reload(), 1500);
