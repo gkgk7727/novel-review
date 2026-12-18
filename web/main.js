@@ -2,16 +2,16 @@
 import "./style.css";
 import * as Y from "yjs";
 import YProvider from "y-partyserver/provider";
-import { Editor, Mark, Extension } from "@tiptap/core";
+import { Editor, Mark, Extension, getSchema } from "@tiptap/core";
 import StarterKit from "@tiptap/starter-kit";
 import Collaboration from "@tiptap/extension-collaboration";
 import CollaborationCaret from "@tiptap/extension-collaboration-caret";
 import { TextStyle, Color, BackgroundColor, FontSize } from "@tiptap/extension-text-style";
 import TextAlign from "@tiptap/extension-text-align";
-import { ySyncPluginKey, absolutePositionToRelativePosition, relativePositionToAbsolutePosition, prosemirrorToYXmlFragment } from "@tiptap/y-tiptap";
+import { ySyncPluginKey, absolutePositionToRelativePosition, relativePositionToAbsolutePosition, prosemirrorToYXmlFragment, yXmlFragmentToProseMirrorRootNode } from "@tiptap/y-tiptap";
 import { Plugin, PluginKey } from "@tiptap/pm/state";
 import { Decoration, DecorationSet } from "@tiptap/pm/view";
-import { Slice } from "@tiptap/pm/model";
+import { Slice, DOMSerializer } from "@tiptap/pm/model";
 import { marked } from "marked";
 import TurndownService from "turndown";
 
@@ -118,7 +118,9 @@ function start() {
 
 function route() {
   const m = location.hash.match(/^#\/doc\/([\w-]+)/);
+  const a = location.hash.match(/^#\/all\/([\w-]+)/);
   if (m) openDoc(m[1]);
+  else if (a) { closeDoc(); openAll(a[1]); }
   else { closeDoc(); renderHome(); showView("home"); }
 }
 
@@ -255,6 +257,7 @@ function openDoc(id) {
   closeDoc();
   showView("editorView");
   $("#docTitle").textContent = docInfo(id)?.title || "원고";
+  setupChapNav(id);
   const ydoc = new Y.Doc();
   const provider = new YProvider(location.host, id, ydoc, { party: PARTY, protocol: PROTO, params: { code: me.code } });
   const comments = ydoc.getMap("comments");
@@ -280,7 +283,15 @@ function openDoc(id) {
     }
     stripOldBookmarkMarks();
     convertPendingBookmarks();
-    if (!cur.jumped) { cur.jumped = true; setTimeout(() => { if (cur?.id === id && bookmarkPos(me.name) != null) { goBookmark(me.name); toast("🔖 내 책갈피 위치부터 펼쳤어요."); } }, 400); }
+    if (!cur.jumped) {
+      cur.jumped = true;
+      const pj = pendingJump?.id === id ? pendingJump : null; pendingJump = null;
+      setTimeout(() => {
+        if (cur?.id !== id) return;
+        if (pj) return jumpToPara(pj.para, pj.comment);
+        if (bookmarkPos(me.name) != null) { goBookmark(me.name); toast("🔖 내 책갈피 위치부터 펼쳤어요."); }
+      }, 400);
+    }
     // 예전에 쓰다 만 내 댓글 초안 정리 (문서를 처음 열 때 한 번만, 지금 쓰고 있는 칸은 건드리지 않음)
     if (!cur.cleaned) {
       cur.cleaned = true;
@@ -1055,7 +1066,8 @@ function scrollInside(el, mode) {
   if (!box) return;
   const r = el.getBoundingClientRect(), b = box.getBoundingClientRect();
   let delta;
-  if (mode === "nearest") { if (r.top < b.top) delta = r.top - b.top - 8; else if (r.bottom > b.bottom) delta = r.bottom - b.bottom + 8; else return; }
+  if (mode === "top") delta = r.top - b.top - 8;
+  else if (mode === "nearest") { if (r.top < b.top) delta = r.top - b.top - 8; else if (r.bottom > b.bottom) delta = r.bottom - b.bottom + 8; else return; }
   else delta = r.top - b.top - (b.height - r.height) / 2;
   box.scrollBy({ top: delta, behavior: "smooth" });
 }
@@ -1066,6 +1078,106 @@ document.addEventListener("scroll", (e) => {
   if (LOCKED().includes(t) && t.scrollTop) t.scrollTop = 0;
   if (t === document.documentElement && window.scrollY) window.scrollTo(0, 0);
 }, true);
+
+/* ───────── 회차 이동 · 전체 보기 ───────── */
+let pendingJump = null; // { id, para, comment } 전체 보기에서 눌러서 들어올 때 이동할 곳
+const chaptersOf = (id) => {
+  const d = docInfo(id);
+  if (!d?.splitFrom) return [];
+  return docsArr.toArray().filter((x) => x.splitFrom === d.splitFrom).sort((a, b) => b.createdAt - a.createdAt);
+};
+function setupChapNav(id) {
+  const list = chaptersOf(id);
+  $("#chapNav").classList.toggle("hidden", !list.length);
+  $("#docTitle").classList.toggle("hidden", !!list.length);
+  if (!list.length) return;
+  $("#chapSel").innerHTML = list.map((d) => `<option value="${d.id}" ${d.id === id ? "selected" : ""}>${esc(d.title)}</option>`).join("");
+  const i = list.findIndex((d) => d.id === id);
+  $("#chapPrev").disabled = i <= 0;
+  $("#chapNext").disabled = i >= list.length - 1;
+  $("#chapPrev").onclick = () => { if (i > 0) location.hash = "#/doc/" + list[i - 1].id; };
+  $("#chapNext").onclick = () => { if (i < list.length - 1) location.hash = "#/doc/" + list[i + 1].id; };
+  $("#chapSel").onchange = (e) => { location.hash = "#/doc/" + e.target.value; };
+  $("#allBtn").onclick = () => { allReturn = { id, para: topVisiblePara() }; location.hash = "#/all/" + id; };
+}
+// 편집 화면에서 지금 보고 있는 맨 위 문단 번호
+function topVisiblePara() {
+  const box = $(".paper-scroll")?.getBoundingClientRect();
+  const kids = [...($("#editor .ProseMirror")?.children || [])];
+  const i = kids.findIndex((el) => el.getBoundingClientRect().bottom > (box?.top || 0) + 10);
+  return Math.max(0, i);
+}
+function jumpToPara(para, commentId) {
+  const el = $("#editor .ProseMirror")?.children[para];
+  if (el) { scrollInside(el, "center"); el.classList.add("flash-p"); setTimeout(() => el.classList.remove("flash-p"), 1600); }
+  if (commentId && cur.comments.get(commentId)?.get("status") === "open") focusComment(commentId, false);
+}
+let allSchema = null, allReturn = null, allLoadId = 0;
+async function openAll(fromId) {
+  showView("allView");
+  const list = chaptersOf(fromId);
+  if (!list.length) { location.hash = "#/doc/" + fromId; return; }
+  const myLoad = ++allLoadId;
+  $("#allTitle").textContent = "📖 " + (docInfo(fromId)?.splitFrom || "전체 보기");
+  $("#allJump").innerHTML = list.map((d) => `<option value="${d.id}">${esc(d.title)}</option>`).join("");
+  $("#allJump").value = fromId;
+  $("#allJump").onchange = (e) => scrollInside($(`#allBody section[data-id="${e.target.value}"]`), "top");
+  $("#allBack").onclick = () => (location.hash = "");
+  $("#allReload").onclick = () => openAll(fromId);
+  if (!allSchema) allSchema = getSchema([StarterKit.configure({ undoRedo: false, link: false }), TextStyle, Color, BackgroundColor, FontSize, TextAlign.configure({ types: ["heading", "paragraph"] }), CommentMark, BookmarkMark]);
+  const ser = DOMSerializer.fromSchema(allSchema);
+  const body = $("#allBody");
+  body.innerHTML = list.map((d) => `<section class="all-ch" data-id="${d.id}"><div class="all-wait">${esc(d.title)} 불러오는 중…</div></section>`).join("");
+  const css = [];
+  let done = 0;
+  const loadOne = async (d) => {
+    const yd = new Y.Doc();
+    const pv = new YProvider(location.host, d.id, yd, { party: PARTY, protocol: PROTO, params: { code: me.code } });
+    await new Promise((res) => { const t = setTimeout(res, 15000); pv.on("synced", (ok) => { if (ok) { clearTimeout(t); res(); } }); });
+    if (myLoad !== allLoadId) { pv.destroy(); yd.destroy(); return; }
+    const sec = body.querySelector(`section[data-id="${d.id}"]`);
+    try {
+      const node = yXmlFragmentToProseMirrorRootNode(yd.getXmlFragment("default"), allSchema);
+      sec.replaceChildren(ser.serializeFragment(node.content));
+      [...sec.children].forEach((el, i) => (el.dataset.para = i));
+      yd.getMap("comments").forEach((c, cid) => {
+        if (c.get("status") !== "open") return;
+        css.push(c.get("kind") === "delete"
+          ? `.all-body span[data-comment-id="${cid}"]{background:rgba(220,60,50,.12);text-decoration:line-through 2px #c8403a}`
+          : `.all-body span[data-comment-id="${cid}"]{background:rgba(255,214,0,.32);border-bottom:2px solid ${c.get("color") || "#f5b400"}}`);
+      });
+    } catch (err) { console.error(err); sec.innerHTML = `<div class="all-wait">${esc(d.title)}: 불러오지 못했어요 (↻ 다시 불러오기)</div>`; }
+    pv.destroy(); yd.destroy();
+    done++;
+    $("#allStatus").textContent = done < list.length ? `불러오는 중… ${done} / ${list.length}` : `회차 ${list.length}개 · 글을 누르면 그 회차의 그 자리로 가서 고칠 수 있어요`;
+    let st = $("#allcss"); if (!st) { st = document.createElement("style"); st.id = "allcss"; document.head.appendChild(st); }
+    st.textContent = css.join("\n");
+  };
+  // 돌아온 회차를 먼저 불러와서 보던 자리로
+  const first = list.find((d) => d.id === fromId);
+  await loadOne(first);
+  if (myLoad !== allLoadId) return;
+  const back = allReturn?.id === fromId ? allReturn : null; allReturn = null;
+  const sec = body.querySelector(`section[data-id="${fromId}"]`);
+  const target = back ? sec?.children[back.para] || sec : sec;
+  if (target) target.scrollIntoView({ block: "start" }), ($("#allScroll").scrollTop -= 20);
+  const rest = list.filter((d) => d.id !== fromId);
+  for (let i = 0; i < rest.length; i += 4) {
+    const anchor = target, before = anchor?.getBoundingClientRect().top;
+    await Promise.all(rest.slice(i, i + 4).map(loadOne));
+    if (myLoad !== allLoadId) return;
+    // 위쪽 회차가 채워지면서 화면이 밀리지 않게 보던 자리 유지
+    if (anchor && before != null) $("#allScroll").scrollTop += anchor.getBoundingClientRect().top - before;
+  }
+}
+$("#allBody").onclick = (e) => {
+  const sec = e.target.closest("section.all-ch");
+  if (!sec) return;
+  let el = e.target; while (el && el.parentElement !== sec) el = el.parentElement;
+  const cm = e.target.closest("span[data-comment-id]");
+  pendingJump = { id: sec.dataset.id, para: +(el?.dataset.para || 0), comment: cm?.dataset.commentId };
+  location.hash = "#/doc/" + sec.dataset.id;
+};
 
 /* ───────── 회차로 나누기 (긴 원고를 "제N화"마다 따로 문서로. 댓글·답글·완료 기록·책갈피도 같이 옮김) ───────── */
 const CH_RE = /^\s*제\s*\d+\s*화/;

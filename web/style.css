@@ -432,3 +432,25 @@ select option { background: #fff; color: #161616; }
 /* 2026-12-18 회차로 나누기 미리보기 */
 .split-list { margin-top: 12px; max-height: 40vh; overflow: auto; border: 1px solid var(--soft); padding: 8px 10px; display: flex; flex-direction: column; gap: 4px; font-size: 13px; background: #fff; }
 .split-list .hint { margin: 0 0 0 6px; }
+
+/* 2026-12-18 회차 이동 · 전체 보기 */
+.chap-nav { display: flex; align-items: center; gap: 4px; min-width: 0; flex-shrink: 1; }
+.chap-nav select { max-width: 34vw; min-width: 0; padding: 5px 8px; }
+.chap-nav .btn.sm { padding: 5px 9px; }
+.chap-nav .btn:disabled { opacity: .3; }
+#allJump { max-width: 30vw; padding: 5px 8px; }
+.all-paper { cursor: pointer; }
+.all-body { min-height: auto; }
+.all-ch + .all-ch { border-top: 1px dashed var(--soft); margin-top: 1.6em; padding-top: 1.6em; }
+.all-body > section > *:hover { background: rgba(0,0,0,.035); }
+.all-wait { color: var(--muted); font-size: 13px; padding: 1em 0; font-family: var(--mono); }
+.flash-p { animation: bmflash 1.6s ease; }
+@media (max-width: 900px) {
+  .chap-nav select { max-width: 38vw; font-size: 13px; }
+  #allJump { max-width: 40vw; }
+}
+@media (max-width: 600px) {
+  #editorView .topbar { flex-wrap: wrap; row-gap: 6px; }
+  .chap-nav:not(.hidden) { order: 10; flex: 1 0 100%; }
+  .chap-nav select { flex: 1; max-width: none; }
+}

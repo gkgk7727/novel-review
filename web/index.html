@@ -53,6 +53,12 @@
   <header class="topbar glass">
     <button id="backBtn" class="btn ghost">←<span class="lbl"> 목록</span></button>
     <div id="docTitle" class="doc-title"></div>
+    <div id="chapNav" class="chap-nav hidden">
+      <button id="chapPrev" class="btn sm" title="이전 화">◀</button>
+      <select id="chapSel" title="회차 고르기"></select>
+      <button id="chapNext" class="btn sm" title="다음 화">▶</button>
+      <button id="allBtn" class="btn sm" title="전체 보기">📖<span class="lbl"> 전체</span></button>
+    </div>
     <div id="connDot" class="conn" title="연결 상태"></div>
     <div class="grow"></div>
     <div id="presence" class="presence"></div>
@@ -83,6 +89,21 @@
     </aside>
   </div>
   <div id="statusBar" class="statusbar"></div>
+</section>
+
+<!-- 4) 전체 보기 (회차 문서를 이어 붙여 읽기 전용으로) -->
+<section id="allView" class="view hidden">
+  <header class="topbar glass">
+    <button id="allBack" class="btn ghost">←<span class="lbl"> 목록</span></button>
+    <div id="allTitle" class="doc-title"></div>
+    <div class="grow"></div>
+    <select id="allJump" title="회차로 건너뛰기"></select>
+    <button id="allReload" class="btn sm" title="최신 내용으로 다시 불러오기">↻</button>
+  </header>
+  <div class="workspace">
+    <div id="allScroll" class="paper-scroll"><div class="paper all-paper"><div id="allBody" class="ProseMirror all-body"></div></div></div>
+  </div>
+  <div id="allStatus" class="statusbar"></div>
 </section>
 
 <div id="modal" class="modal hidden"><div class="modal-box glass"></div></div>
