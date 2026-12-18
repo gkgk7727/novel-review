@@ -460,3 +460,7 @@ select option { background: #fff; color: #161616; }
 .all-cmt { position: fixed; left: 50%; bottom: 46px; transform: translateX(-50%); z-index: 45; box-shadow: 4px 4px 0 rgba(0,0,0,.15); }
 .ccard textarea.a-reply { width: 100%; min-height: 54px; resize: vertical; font-size: 13px; }
 .all-body span.flash-p { animation: bmflash 1.6s ease; }
+
+/* 2026-12-18 한 문서로 합치기 · 숨긴 문서 */
+.doc-card.is-hidden { opacity: .55; }
+.hidden-toggle { align-self: center; margin-top: 6px; }

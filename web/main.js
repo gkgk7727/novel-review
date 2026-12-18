@@ -145,20 +145,27 @@ const docInfo = (id) => docsArr?.toArray().find((d) => d.id === id);
 function renderHome() {
   if (!me) return;
   $("#homeMe").innerHTML = `<i style="background:${me.color}"></i>${esc(me.name)}`;
-  const list = (docsArr?.toArray() || []).slice().sort((a, b) => b.createdAt - a.createdAt);
-  $("#docList").innerHTML = list.length
+  const all = (docsArr?.toArray() || []).slice().sort((a, b) => b.createdAt - a.createdAt);
+  const nHidden = all.filter((d) => d.hidden).length;
+  const list = all.filter((d) => showHidden || !d.hidden);
+  $("#docList").innerHTML = (list.length
     ? list.map((d) => `
-      <div class="doc-card glass" data-id="${d.id}">
+      <div class="doc-card glass ${d.hidden ? "is-hidden" : ""}" data-id="${d.id}">
         <div class="doc-icon">${d.type === "docx" ? "📘" : d.type === "md" ? "📝" : "📄"}</div>
         <div class="doc-meta"><div class="doc-name">${esc(d.title)}</div>
         <div class="doc-sub">${d.splitFrom ? `✂️ ${esc(d.splitFrom)}에서 나눔` : isOriginal(d) ? "📖 누르면 회차 내용이 실시간으로 반영된 전체 화면" : `${esc(d.createdBy)} · ${fmt(d.createdAt)}`}</div></div>
+        ${d.hidden ? `<button class="btn ghost sm" data-act="unhide">다시 보이기</button>` : ""}
+        ${isOriginal(d) && !d.hidden ? `<button class="btn primary sm" data-act="merge" title="회차들을 댓글·기록과 함께 한 문서로 합치기">🧩 한 문서로 합치기</button>` : ""}
         ${isOriginal(d) ? `<button class="btn ghost sm" data-act="raw" title="나누기 전 원본 파일을 그대로 열기">옛 원본 열기</button>` : ""}
         <button class="btn ghost sm" data-act="rename">이름 바꾸기</button>
         <button class="btn ghost sm" data-act="del">목록에서 삭제</button>
       </div>`).join("")
-    : `<div class="empty">아직 올린 원고가 없어요. 위에서 파일을 올려 보세요.</div>`;
+    : `<div class="empty">아직 올린 원고가 없어요. 위에서 파일을 올려 보세요.</div>`)
+    + (nHidden ? `<button id="toggleHidden" class="btn ghost sm hidden-toggle">${showHidden ? "숨긴 문서 감추기" : `숨긴 문서 ${nHidden}개 보기 (합치기 전 회차·옛 원본)`}</button>` : "");
 }
+let showHidden = false;
 $("#docList").onclick = async (e) => {
+  if (e.target.id === "toggleHidden") { showHidden = !showHidden; return renderHome(); }
   const card = e.target.closest(".doc-card");
   if (!card) return;
   const id = card.dataset.id;
@@ -170,7 +177,10 @@ $("#docList").onclick = async (e) => {
   } else if (act === "del") {
     if (await confirmBox("목록에서 삭제", `「${esc(docsArr.get(i).title)}」을(를) 목록에서 지울까요?<br>함께 쓰는 사람의 목록에서도 사라져요.`, "삭제"))
       docsArr.delete(i, 1);
-  } else if (act === "raw") location.hash = "#/doc/" + id;
+  } else if (act === "unhide") {
+    indexDoc.transact(() => { const d = docsArr.get(i); docsArr.delete(i, 1); docsArr.insert(i, [{ ...d, hidden: false }]); });
+  } else if (act === "merge") mergeChapters(id);
+  else if (act === "raw") location.hash = "#/doc/" + id;
   else location.hash = (isOriginal(docInfo(id)) ? "#/all/" : "#/doc/") + id;
 };
 
@@ -286,6 +296,7 @@ function openDoc(id) {
     }
     stripOldBookmarkMarks();
     convertPendingBookmarks();
+    convertPendingDelPos();
     if (!cur.jumped) {
       cur.jumped = true;
       const pj = pendingJump?.id === id ? pendingJump : null; pendingJump = null;
@@ -867,6 +878,20 @@ function convertPendingBookmarks() {
     } catch {}
   });
 }
+// 한 문서로 합칠 때 옮겨진 삭제 기록은 "숫자 위치"(delPos)로 와 있으므로, 열면 되살리기용 위치로 바꿔 둠
+function convertPendingDelPos() {
+  const y = ysync();
+  if (!y) return;
+  const size = cur.editor.state.doc.content.size;
+  cur.comments.forEach((c) => {
+    const p = c.get("delPos");
+    if (p == null || c.get("delRel")) return;
+    try {
+      const rel = absolutePositionToRelativePosition(Math.max(0, Math.min(p, size)), y.type, y.binding.mapping);
+      cur.ydoc.transact(() => { c.set("delRel", Y.relativePositionToJSON(rel)); c.delete("delPos"); });
+    } catch {}
+  });
+}
 function bookmarkPos(name, state) {
   if (!cur) return null;
   const b = cur.ydoc.getMap("bookmarks").get(name);
@@ -1087,7 +1112,7 @@ let pendingJump = null; // { id, para, comment } 전체 보기에서 눌러서 �
 const ORIG_SUFFIX = " (나누기 전 원본)";
 const baseTitle = (d) => (d.title || "").replace(ORIG_SUFFIX, "");
 // 원본(나누기 전) 문서인지: 그 이름에서 나뉜 회차 문서가 있으면 원본
-const isOriginal = (d) => !!d && !d.splitFrom && (d.splitGroup ? true : docsArr.toArray().some((x) => x.splitFrom && !x.splitGroup && x.splitFrom === baseTitle(d)));
+const isOriginal = (d) => !!d && !d.splitFrom && !d.merged && (d.splitGroup ? true : docsArr.toArray().some((x) => x.splitFrom && !x.splitGroup && x.splitFrom === baseTitle(d)));
 const chaptersOf = (id) => {
   const d = docInfo(id);
   if (!d) return [];
@@ -1466,6 +1491,99 @@ async function splitChapters() {
   });
   toast(`✂️ ${made.length}개 회차로 나눴어요. 목록에서 회차를 골라 여세요.`);
   location.hash = "";
+}
+/* ───────── 한 문서로 합치기 (회차로 나눈 것을 댓글·기록과 함께 다시 한 문서로) ───────── */
+function loadYDoc(id) {
+  return new Promise((res, rej) => {
+    const yd = new Y.Doc();
+    const pv = new YProvider(location.host, id, yd, { party: PARTY, protocol: PROTO, params: { code: me.code } });
+    const t = setTimeout(() => { pv.destroy(); rej(new Error("서버 응답이 없어요")); }, 30000);
+    pv.on("synced", (ok) => { if (ok) { clearTimeout(t); res({ yd, pv }); } });
+  });
+}
+// Yjs 상대 위치 → 이 회차 안의 숫자 위치 (문단 바로 안의 글자만. 못 찾으면 null)
+function relToPm(yd, relJson, root) {
+  try {
+    const abs = Y.createAbsolutePositionFromRelativePosition(Y.createRelativePositionFromJSON(relJson), yd);
+    if (!abs) return null;
+    const frag = yd.getXmlFragment("default");
+    const tops = frag.toArray();
+    const before = (k) => { let p = 0; for (let i = 0; i < k; i++) p += root.child(i).nodeSize; return p; };
+    const len = (c) => (c instanceof Y.XmlText ? c.length : 1);
+    if (abs.type === frag) return before(abs.index);
+    let el = abs.type, inner = 0;
+    if (abs.type instanceof Y.XmlText) { el = abs.type._item?.parent; const kids = el?.toArray() || []; for (const c of kids) { if (c === abs.type) break; inner += len(c); } inner += abs.index; }
+    else { const kids = abs.type.toArray(); for (let i = 0; i < abs.index; i++) inner += len(kids[i]); }
+    const k = tops.indexOf(el);
+    return k < 0 ? null : before(k) + 1 + inner;
+  } catch { return null; }
+}
+async function mergeChapters(origId) {
+  const orig = docInfo(origId), list = chaptersOf(origId);
+  if (!orig || !list.length) return toast("합칠 회차를 찾지 못했어요.");
+  const title = baseTitle(orig);
+  const ok = await confirmBox("🧩 한 문서로 합치기",
+    `「${esc(title)}」의 회차 <b>${list.length}개</b>를 순서대로 한 문서로 합칠게요. 댓글·답글·완료 기록·삭제 기록·책갈피도 같이 옮겨요.<br>
+    회차 문서와 옛 원본은 지우지 않고 목록에서 <b>숨기기만</b> 해요(맨 아래 「숨긴 문서 보기」로 다시 볼 수 있어요).<br>
+    ⚠ 합치는 동안(1~2분) 함께 쓰는 사람은 회차를 고치지 말아 주세요. 합친 뒤에 회차에서 고친 건 새 문서에 들어가지 않아요.
+    <div class="split-list">${list.map((d) => `<div>${esc(d.title)}</div>`).join("")}</div>`, "합치기");
+  if (!ok) return;
+  const status = (t) => { $("#statusBar").textContent = t; toast(t); };
+  if (!allSchema) allSchema = getSchema([StarterKit.configure({ undoRedo: false, link: false }), TextStyle, Color, BackgroundColor, FontSize, TextAlign.configure({ types: ["heading", "paragraph"] }), CommentMark, BookmarkMark]);
+  const nodes = [], nd = new Y.Doc(), cm = [], bms = [];
+  let lostDel = 0;
+  try {
+    for (let k = 0; k < list.length; k++) {
+      status(`🧩 합치는 중… ${k + 1} / ${list.length}  (창을 닫지 마세요)`);
+      const { yd, pv } = await loadYDoc(list[k].id);
+      try {
+        const root = yXmlFragmentToProseMirrorRootNode(yd.getXmlFragment("default"), allSchema);
+        const base = nodes.reduce((a, n) => a + n.nodeSize, 0);
+        const sameShape = yd.getXmlFragment("default").length === root.childCount;
+        root.forEach((n) => nodes.push(n));
+        yd.getMap("comments").forEach((c, cid) => {
+          if (c.get("status") === "draft") return;
+          const o = {};
+          c.forEach((v, key) => { o[key] = key === "replies" ? v.toArray() : v; });
+          if (o.delRel || o.delPos != null) {
+            const p = o.delPos != null ? o.delPos : sameShape ? relToPm(yd, o.delRel, root) : null;
+            delete o.delRel; delete o.delPos;
+            if (p != null) o.delPos = base + p; else if (o.deleted) lostDel++;
+          }
+          cm.push([cid, o]);
+        });
+        yd.getMap("bookmarks").forEach((b, name) => {
+          const p = b.pos != null ? b.pos : b.rel && sameShape ? relToPm(yd, b.rel, root) : null;
+          if (p != null) bms.push([name, { pos: base + p, at: b.at, color: b.color }]);
+        });
+      } finally { pv.destroy(); yd.destroy(); }
+    }
+    status("🧩 새 문서로 올리는 중…");
+    nd.transact(() => {
+      prosemirrorToYXmlFragment(allSchema.topNodeType.create(null, nodes), nd.getXmlFragment("default"));
+      const m = nd.getMap("comments");
+      cm.forEach(([cid, o]) => {
+        const ym = new Y.Map();
+        Object.entries(o).forEach(([key, v]) => { if (key === "replies") { const a = new Y.Array(); a.push(v); ym.set("replies", a); } else ym.set(key, v); });
+        m.set(cid, ym);
+      });
+      const bm = nd.getMap("bookmarks");
+      bms.forEach(([name, b]) => bm.set(name, b));
+    });
+    const id = uid();
+    await pushDoc(id, nd, nodes.length, cm.length);
+    const hideIds = new Set([origId, ...list.map((d) => d.id)]);
+    indexDoc.transact(() => {
+      const arr = docsArr.toArray();
+      for (let i = arr.length - 1; i >= 0; i--) if (hideIds.has(arr[i].id)) { docsArr.delete(i, 1); docsArr.insert(i, [{ ...arr[i], hidden: true }]); }
+      docsArr.push([{ id, title, type: orig.type || "md", createdBy: me.name, createdAt: Date.now(), merged: true }]);
+    });
+    toast(`🧩 한 문서로 합쳤어요 (댓글 ${cm.length}개).${lostDel ? ` 예전 삭제 기록 ${lostDel}개는 되살리기 위치를 못 찾았어요.` : ""}`);
+    location.hash = "#/doc/" + id;
+  } catch (err) {
+    console.error(err);
+    status("합치기가 중간에 멈췄어요: " + err.message + " · 회차와 원본은 그대로예요. 다시 해 보거나 Claude에게 알려 주세요.");
+  }
 }
 // 새 문서를 서버에 올리고, 다시 받아 와서 제대로 들어갔는지 확인
 function pushDoc(id, nd, nBlocks, nComments) {
