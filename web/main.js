@@ -294,7 +294,8 @@ function openDoc(id) {
   provider.awareness.on("change", renderPresence);
   comments.observeDeep(renderComments);
   editor.on("transaction", updateToolbar);
-  editor.on("update", () => { updateStats(); clearTimeout(openDoc._t); openDoc._t = setTimeout(renderComments, 800); });
+  // 긴 원고에서 글자 칠 때마다 전체를 다시 세지 않도록, 손을 멈춘 뒤에 한 번만 계산
+  editor.on("update", () => { clearTimeout(openDoc._s); openDoc._s = setTimeout(updateStats, 1200); clearTimeout(openDoc._t); openDoc._t = setTimeout(renderComments, 1500); });
   editor.view.dom.addEventListener("click", (e) => {
     const ids = [];
     let el = e.target.closest("[data-comment-id]");
@@ -622,6 +623,15 @@ function dropDraft(id) {
   }
   cur.comments.delete(id);
 }
+// 모든 댓글의 본문 첫 위치를 한 번에 찾기 (댓글마다 원고 전체를 훑지 않게)
+function commentFirstPositions() {
+  const m = new Map();
+  cur.editor.state.doc.descendants((node, pos) => {
+    if (!node.isText) return;
+    for (const mk of node.marks) if (mk.type.name === "comment" && !m.has(mk.attrs.commentId)) m.set(mk.attrs.commentId, pos);
+  });
+  return m;
+}
 function firstPos(id) {
   let p = Infinity;
   cur.editor.state.doc.descendants((node, pos) => {
@@ -647,7 +657,8 @@ function renderComments() {
   if (!cur) return;
   const all = [];
   cur.comments.forEach((c) => all.push(commentObj(c)));
-  const open = all.filter((o) => o.status === "open").map((o) => ({ ...o, pos: firstPos(o.id) })).sort((a, b) => a.pos - b.pos);
+  const firstAt = commentFirstPositions();
+  const open = all.filter((o) => o.status === "open").map((o) => ({ ...o, pos: firstAt.get(o.id) ?? Infinity })).sort((a, b) => a.pos - b.pos);
   $("#openCount").textContent = open.length;
   $("#openCountM").textContent = open.length;
   // 본문 형광 표시: 열린 댓글과 내가 쓰는 중인 댓글만
