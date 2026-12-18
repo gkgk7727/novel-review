@@ -1450,7 +1450,10 @@ $("#allLogBtn").onclick = () => {
   });
 };
 $("#allBody").onclick = (e) => {
-  if (!getSelection().isCollapsed) return; // 드래그 중엔 그대로
+  const cm0 = e.target.closest("span[data-comment-id]");
+  const gs = getSelection();
+  // 드래그로 글을 고르는 중엔 그대로 (댓글 글자를 톡 누른 건 고른 게 남아 있어도 댓글로 이동)
+  if (!cm0 && !gs.isCollapsed && !$("#editor").contains(gs.anchorNode)) return;
   const sec = e.target.closest("section.all-ch");
   if (!sec || sec.classList.contains("live") || e.target.closest("#editor")) return;
   let el = e.target; while (el && el.parentElement !== sec) el = el.parentElement;
