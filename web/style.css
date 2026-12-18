@@ -428,3 +428,7 @@ select option { background: #fff; color: #161616; }
 .del-tag { font-size: 11.5px; font-weight: 700; color: #c8403a; }
 .done-by.del { color: #c8403a; }
 .ccard .row .hint { margin: 0 auto 0 0; align-self: center; }
+
+/* 2026-12-18 회차로 나누기 미리보기 */
+.split-list { margin-top: 12px; max-height: 40vh; overflow: auto; border: 1px solid var(--soft); padding: 8px 10px; display: flex; flex-direction: column; gap: 4px; font-size: 13px; background: #fff; }
+.split-list .hint { margin: 0 0 0 6px; }

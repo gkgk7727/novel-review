@@ -8,7 +8,7 @@ import Collaboration from "@tiptap/extension-collaboration";
 import CollaborationCaret from "@tiptap/extension-collaboration-caret";
 import { TextStyle, Color, BackgroundColor, FontSize } from "@tiptap/extension-text-style";
 import TextAlign from "@tiptap/extension-text-align";
-import { ySyncPluginKey, absolutePositionToRelativePosition, relativePositionToAbsolutePosition } from "@tiptap/y-tiptap";
+import { ySyncPluginKey, absolutePositionToRelativePosition, relativePositionToAbsolutePosition, prosemirrorToYXmlFragment } from "@tiptap/y-tiptap";
 import { Plugin, PluginKey } from "@tiptap/pm/state";
 import { Decoration, DecorationSet } from "@tiptap/pm/view";
 import { Slice } from "@tiptap/pm/model";
@@ -148,7 +148,7 @@ function renderHome() {
       <div class="doc-card glass" data-id="${d.id}">
         <div class="doc-icon">${d.type === "docx" ? "📘" : d.type === "md" ? "📝" : "📄"}</div>
         <div class="doc-meta"><div class="doc-name">${esc(d.title)}</div>
-        <div class="doc-sub">${esc(d.createdBy)} · ${fmt(d.createdAt)}</div></div>
+        <div class="doc-sub">${d.splitFrom ? `✂️ ${esc(d.splitFrom)}에서 나눔` : `${esc(d.createdBy)} · ${fmt(d.createdAt)}`}</div></div>
         <button class="btn ghost sm" data-act="rename">이름 바꾸기</button>
         <button class="btn ghost sm" data-act="del">목록에서 삭제</button>
       </div>`).join("")
@@ -279,6 +279,7 @@ function openDoc(id) {
       pendingImport = null;
     }
     stripOldBookmarkMarks();
+    convertPendingBookmarks();
     if (!cur.jumped) { cur.jumped = true; setTimeout(() => { if (cur?.id === id && bookmarkPos(me.name) != null) { goBookmark(me.name); toast("🔖 내 책갈피 위치부터 펼쳤어요."); } }, 400); }
     // 예전에 쓰다 만 내 댓글 초안 정리 (문서를 처음 열 때 한 번만, 지금 쓰고 있는 칸은 건드리지 않음)
     if (!cur.cleaned) {
@@ -839,6 +840,19 @@ function ysync(state) {
   return y?.binding?.mapping && y.type ? y : null;
 }
 // 책갈피 위치(본문 안 숫자 위치). 글이 고쳐져도 Yjs 상대 위치라 따라 움직임
+// 회차로 나눌 때 옮겨진 책갈피는 "숫자 위치"로만 와 있으므로, 문서를 열면 제대로 된 위치로 바꿔 둠
+function convertPendingBookmarks() {
+  const y = ysync(), map = cur.ydoc.getMap("bookmarks");
+  if (!y) return;
+  const size = cur.editor.state.doc.content.size;
+  map.forEach((b, name) => {
+    if (b.rel || b.pos == null) return;
+    try {
+      const rel = absolutePositionToRelativePosition(Math.max(1, Math.min(b.pos, size - 1)), y.type, y.binding.mapping);
+      map.set(name, { rel: Y.relativePositionToJSON(rel), at: b.at, color: b.color });
+    } catch {}
+  });
+}
 function bookmarkPos(name, state) {
   if (!cur) return null;
   const b = cur.ydoc.getMap("bookmarks").get(name);
@@ -1007,6 +1021,7 @@ $("#exportMenu").onclick = (e) => {
   const kind = e.target.dataset.export;
   if (!kind || !cur) return;
   $("#exportMenu").classList.add("hidden");
+  if (kind === "split") return splitChapters();
   const title = docInfo(cur.id)?.title || "원고";
   const holder = document.createElement("div");
   holder.innerHTML = cur.editor.getHTML();
@@ -1051,6 +1066,102 @@ document.addEventListener("scroll", (e) => {
   if (LOCKED().includes(t) && t.scrollTop) t.scrollTop = 0;
   if (t === document.documentElement && window.scrollY) window.scrollTo(0, 0);
 }, true);
+
+/* ───────── 회차로 나누기 (긴 원고를 "제N화"마다 따로 문서로. 댓글·답글·완료 기록·책갈피도 같이 옮김) ───────── */
+const CH_RE = /^\s*제\s*\d+\s*화/;
+function findChapters(doc) {
+  const n = doc.childCount, hits = [];
+  for (let i = 0; i < n; i++) if (CH_RE.test(doc.child(i).textContent)) hits.push(i);
+  // 목차처럼 제목만 줄줄이 있는 줄은 회차 시작으로 치지 않음 (다음 회차 제목까지 본문이 2문단 이상 있어야 진짜 회차)
+  const starts = hits.filter((i, k) => (k + 1 < hits.length ? hits[k + 1] : n) - i >= 3);
+  const parts = [];
+  if (!starts.length) return parts;
+  if (starts[0] > 0) parts.push({ from: 0, to: starts[0], title: "머리말·목차" });
+  starts.forEach((st, k) => parts.push({ from: st, to: k + 1 < starts.length ? starts[k + 1] : n, title: doc.child(st).textContent.trim().slice(0, 40) }));
+  return parts;
+}
+async function splitChapters() {
+  const src = cur, doc = src.editor.state.doc;
+  const parts = findChapters(doc);
+  if (parts.length < 2) return toast("「제1화」처럼 시작하는 회차 제목을 찾지 못했어요.");
+  // 문단 번호 → 문서 안 위치
+  const offs = [0]; for (let i = 0; i < doc.childCount; i++) offs.push(offs[i] + doc.child(i).nodeSize);
+  const partOf = (pos) => { if (pos == null || !isFinite(pos)) return -1; for (let k = parts.length - 1; k >= 0; k--) if (pos >= offs[parts[k].from]) return k; return 0; };
+  // 댓글이 어느 회차에 있는지
+  const firstAt = commentFirstPositions(), y = ysync();
+  const where = new Map();
+  src.comments.forEach((c, id) => {
+    let pos = firstAt.get(id);
+    if (pos == null && c.get("delRel") && y) { try { pos = relativePositionToAbsolutePosition(src.ydoc, y.type, Y.createRelativePositionFromJSON(c.get("delRel")), y.binding.mapping); } catch {} }
+    if (c.get("status") === "draft") return;
+    where.set(id, pos == null ? 0 : partOf(pos));
+  });
+  const bms = [];
+  src.ydoc.getMap("bookmarks").forEach((b, name) => { const pos = bookmarkPos(name); if (pos != null) bms.push({ name, b, k: partOf(pos), pos }); });
+  parts.forEach((p, k) => { p.nComments = [...where.values()].filter((v) => v === k).length; });
+  const origTitle = docInfo(src.id)?.title || "원고";
+  const ok = await confirmBox("✂️ 회차로 나누기",
+    `「${esc(origTitle)}」을(를) <b>${parts.length}개</b> 문서로 나눌게요. 댓글·답글·완료 기록·책갈피도 각 회차로 옮겨요.<br>원래 원고는 지우지 않고 「(나누기 전 원본)」으로 이름만 바꿔 남겨 둬요.
+    <div class="split-list">${parts.map((p) => `<div>${esc(p.title)} <span class="hint">문단 ${p.to - p.from}개 · 댓글 ${p.nComments}개</span></div>`).join("")}</div>`, "나누기");
+  if (!ok) return;
+  const status = (t) => { $("#statusBar").textContent = t; toast(t); };
+  const base = Date.now(), made = [];
+  try {
+    for (let k = 0; k < parts.length; k++) {
+      const p = parts[k];
+      status(`✂️ 나누는 중… ${k + 1} / ${parts.length}  (창을 닫지 마세요)`);
+      const nodes = []; for (let i = p.from; i < p.to; i++) nodes.push(doc.child(i));
+      const pmDoc = doc.type.create(null, nodes);
+      const nd = new Y.Doc();
+      const id = uid();
+      nd.transact(() => {
+        prosemirrorToYXmlFragment(pmDoc, nd.getXmlFragment("default"));
+        const cm = nd.getMap("comments");
+        src.comments.forEach((c, cid) => {
+          if (where.get(cid) !== k) return;
+          const m = new Y.Map();
+          c.forEach((v, key) => { if (key === "replies") { const a = new Y.Array(); a.push(v.toArray()); m.set("replies", a); } else if (key !== "delRel") m.set(key, v); });
+          cm.set(cid, m);
+        });
+        const bm = nd.getMap("bookmarks");
+        bms.filter((x) => x.k === k).forEach((x) => bm.set(x.name, { pos: x.pos - offs[p.from], at: x.b.at, color: x.b.color }));
+      });
+      await pushDoc(id, nd, nodes.length, nd.getMap("comments").size);
+      made.push({ id, title: p.title, type: docInfo(src.id)?.type || "md", createdBy: me.name, createdAt: base - k, splitFrom: origTitle });
+    }
+  } catch (err) {
+    console.error(err);
+    return status("나누기가 중간에 멈췄어요: " + err.message + " · 원래 원고는 그대로예요. 다시 해 보거나 Claude에게 알려 주세요.");
+  }
+  indexDoc.transact(() => {
+    docsArr.push(made);
+    const i = docsArr.toArray().findIndex((d) => d.id === src.id);
+    if (i >= 0) { const d = docsArr.get(i); docsArr.delete(i, 1); docsArr.insert(i, [{ ...d, title: d.title + " (나누기 전 원본)", createdAt: base + 1 }]); }
+  });
+  toast(`✂️ ${made.length}개 회차로 나눴어요. 목록에서 회차를 골라 여세요.`);
+  location.hash = "";
+}
+// 새 문서를 서버에 올리고, 다시 받아 와서 제대로 들어갔는지 확인
+function pushDoc(id, nd, nBlocks, nComments) {
+  const connect = (ydoc) => new Promise((res, rej) => {
+    const pv = new YProvider(location.host, id, ydoc, { party: PARTY, protocol: PROTO, params: { code: me.code } });
+    const t = setTimeout(() => { pv.destroy(); rej(new Error("서버 응답이 없어요")); }, 20000);
+    pv.on("synced", (ok) => { if (ok) { clearTimeout(t); res(pv); } });
+  });
+  return (async () => {
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const pv = await connect(nd);
+      await new Promise((r) => setTimeout(r, 1500 + attempt * 1500));
+      pv.destroy();
+      const check = new Y.Doc();
+      const pv2 = await connect(check);
+      const okBlocks = check.getXmlFragment("default").length === nBlocks, okC = check.getMap("comments").size === nComments;
+      pv2.destroy(); check.destroy();
+      if (okBlocks && okC) { nd.destroy(); return; }
+    }
+    throw new Error("서버에 저장된 것을 확인하지 못했어요");
+  })();
+}
 
 /* ───────── 새 버전 자동 새로고침 (예전 화면이 남아 글을 망가뜨리지 않도록) ───────── */
 const MY_BUNDLE = ([...document.scripts].find((x) => x.type === "module")?.src || "").replace(location.origin, "");
