@@ -255,10 +255,10 @@ function closeDoc() {
   cur = null;
   activeComment = null;
 }
-function openDoc(id) {
-  if (cur?.id === id) return showView("editorView");
+function openDoc(id, opts = {}) {
+  if (cur?.id === id && !opts.host) return showView("editorView");
   closeDoc();
-  showView("editorView");
+  if (!opts.host) { restoreEditorDom(); showView("editorView"); }
   $("#docTitle").textContent = docInfo(id)?.title || "원고";
   setupChapNav(id);
   const ydoc = new Y.Doc();
@@ -276,7 +276,8 @@ function openDoc(id) {
     ],
     editorProps: { attributes: { spellcheck: "false" } },
   });
-  cur = { id, ydoc, provider, editor, comments };
+  cur = { id, ydoc, provider, editor, comments, inAll: !!opts.host };
+  if (opts.host) cur.jumped = true;
 
   provider.on("synced", (ok) => {
     if (!ok || !cur || cur.id !== id) return;
@@ -286,6 +287,7 @@ function openDoc(id) {
     }
     stripOldBookmarkMarks();
     convertPendingBookmarks();
+    if (opts.onSynced) { const f = opts.onSynced; opts.onSynced = null; f(); }
     if (!cur.jumped) {
       cur.jumped = true;
       const pj = pendingJump?.id === id ? pendingJump : null; pendingJump = null;
@@ -1144,7 +1146,30 @@ let allSchema = null, allReturn = null, allLoadId = 0;
 let allConns = []; // 실시간 연결 (전체 보기 화면을 떠나면 끊음)
 let allChaps = new Map(); // 회차 id → { d, yd, idx }
 let allActive = null;
+// 편집기·도구 모음·댓글 창을 전체 보기 안으로 옮겼다가 되돌리기
+function moveEditorDomToAll() {
+  const v = $("#allView");
+  v.insertBefore($("#toolbar"), v.querySelector(".workspace"));
+  v.querySelector(".workspace").appendChild($("#panel"));
+  document.querySelectorAll(".all-only").forEach((e) => e.classList.remove("hidden"));
+  $("#panel").classList.add("in-all");
+}
+function restoreEditorDom() {
+  const ev = $("#editorView");
+  if ($("#toolbar").parentElement !== ev) ev.insertBefore($("#toolbar"), ev.querySelector(".workspace"));
+  const ws = ev.querySelector(".workspace");
+  if ($("#panel").parentElement !== ws) ws.appendChild($("#panel"));
+  const paper = ev.querySelector(".paper");
+  if ($("#editor").parentElement !== paper) paper.appendChild($("#editor"));
+  document.querySelectorAll(".all-only").forEach((e) => e.classList.add("hidden"));
+  $("#panel").classList.remove("in-all");
+  $("#toolbar").classList.remove("hidden");
+}
+let allRenderFns = new Map();
 function closeAll() {
+  if (cur?.inAll) closeDoc();
+  restoreEditorDom();
+  allRenderFns = new Map();
   allLoadId++;
   allConns.forEach(({ pv, yd }) => { try { pv.destroy(); yd.destroy(); } catch {} });
   allConns = [];
@@ -1153,6 +1178,8 @@ function closeAll() {
 }
 async function openAll(fromId) {
   closeAll();
+  moveEditorDomToAll();
+  $("#toolbar").classList.add("hidden");
   showView("allView");
   const list = chaptersOf(fromId);
   if (!list.length) { location.hash = "#/doc/" + fromId; return; }
@@ -1172,7 +1199,7 @@ async function openAll(fromId) {
   const cssBy = new Map();
   const applyCss = () => { let st = $("#allcss"); if (!st) { st = document.createElement("style"); st.id = "allcss"; document.head.appendChild(st); } st.textContent = [...cssBy.values()].join("\n"); };
   let loaded = 0;
-  const setStatus = () => ($("#allStatus").textContent = loaded < list.length ? `불러오는 중… ${loaded} / ${list.length}` : `🟢 실시간 반영 중 · 회차 ${list.length}개 · 글을 누르면 그 회차의 그 자리로 가서 고칠 수 있어요`);
+  const setStatus = () => ($("#allStatus").textContent = loaded < list.length ? `불러오는 중… ${loaded} / ${list.length}` : `🟢 실시간 반영 중 · 회차 ${list.length}개 · 글을 누르면 그 자리에서 바로 고칠 수 있어요`);
   // 화면 위쪽 내용이 바뀌어도 보고 있던 글이 밀리지 않게
   const keepView = (fn) => {
     const top = scroller.getBoundingClientRect().top;
@@ -1184,10 +1211,12 @@ async function openAll(fromId) {
   const render = (d, yd) => {
     const sec = body.querySelector(`section[data-id="${d.id}"]`);
     if (!sec) return;
+    allRenderFns.set(d.id, () => render(d, yd));
+    if (cur?.inAll && cur.id === d.id) { scheduleAllPanel(); return; } // 지금 고치는 회차는 편집기가 직접 보여줌
     try {
       const node = yXmlFragmentToProseMirrorRootNode(yd.getXmlFragment("default"), allSchema);
       const frag = ser.serializeFragment(node.content);
-      keepView(() => { sec.replaceChildren(frag); [...sec.children].forEach((el, i) => (el.dataset.para = i)); });
+      keepView(() => { sec.classList.remove("live"); sec.replaceChildren(frag); [...sec.children].forEach((el, i) => (el.dataset.para = i)); });
       const css = [];
       yd.getMap("comments").forEach((c, cid) => {
         if (c.get("status") !== "open") return;
@@ -1236,13 +1265,15 @@ function renderAllPanel() {
   const order = new Map();
   $("#allBody").querySelectorAll("span[data-comment-id]").forEach((s, i) => { if (!order.has(s.dataset.commentId)) order.set(s.dataset.commentId, i); });
   const open = [];
+  let activeOpen = 0;
   allChaps.forEach(({ d, yd, idx }) => yd.getMap("comments").forEach((c) => {
     if (c.get("status") !== "open") return;
+    if (cur?.inAll && cur.id === d.id) { activeOpen++; return; } // 지금 고치는 회차 댓글은 위 목록에
     const o = commentObj(c);
     open.push({ ...o, ch: d.id, chTitle: d.title, idx, ord: order.get(o.id) ?? 1e9 });
   }));
   open.sort((a, b) => a.idx - b.idx || a.ord - b.ord);
-  $("#allCount").textContent = open.length; $("#allCountM").textContent = open.length;
+  $("#allCount").textContent = open.length; $("#allCountM").textContent = open.length + activeOpen;
   const keep = {}; let typing = null;
   document.querySelectorAll(".a-reply").forEach((t) => { if (t.value) keep[t.dataset.id] = t.value; if (t === document.activeElement) typing = t.dataset.id; });
   $("#allList").innerHTML = open.length ? open.map((o) => {
@@ -1268,13 +1299,48 @@ function renderAllPanel() {
   for (const [id, v] of Object.entries(keep)) { const t = document.querySelector(`.a-reply[data-id="${id}"]`); if (t) t.value = v; }
   if (typing) document.querySelector(`.a-reply[data-id="${typing}"]`)?.focus();
 }
+// 전체 보기 안에서 그 회차를 그 자리에서 바로 고칠 수 있게 (편집기로 바꿈). 한 번에 한 회차만 편집기라 빠름
+function activateChapter(ch, pj = {}) {
+  const sec = $("#allBody").querySelector(`section[data-id="${ch}"]`);
+  if (!sec) return;
+  if (cur?.inAll && cur.id === ch) { if (pj.action || pj.comment) jumpToPara(pj.para ?? 0, pj.comment, pj); return; }
+  const scroller = $("#allScroll");
+  if (cur?.inAll) { const prev = cur.id; closeDoc(); $("#allBody").appendChild($("#editor")); $("#editor").classList.add("hidden"); allRenderFns.get(prev)?.(); }
+  const ed = $("#editor");
+  ed.classList.add("hidden");
+  sec.appendChild(ed);
+  // 도구 막대가 나타나며 글이 밀리지 않게 보던 자리 유지
+  const keepEl = sec.children[pj.para ?? 0], keepTop = keepEl?.getBoundingClientRect().top;
+  $("#toolbar").classList.remove("hidden");
+  if (keepEl && keepTop != null) scroller.scrollTop += keepEl.getBoundingClientRect().top - keepTop;
+  openDoc(ch, {
+    host: sec,
+    onSynced: () => {
+      const anchor = sec.children[pj.para ?? 0];
+      const before = anchor?.getBoundingClientRect().top;
+      [...sec.children].forEach((c) => { if (c !== ed) c.remove(); });
+      ed.classList.remove("hidden");
+      sec.classList.add("live");
+      const target = $("#editor .ProseMirror")?.children[pj.para ?? 0];
+      if (target && before != null) scroller.scrollTop += target.getBoundingClientRect().top - before;
+      if (pj.action || pj.comment) jumpToPara(pj.para ?? 0, pj.comment, pj);
+      else {
+        // 누른 문단 끝에 커서
+        const doc = cur.editor.state.doc, para = Math.min(pj.para ?? 0, doc.childCount - 1);
+        let pos = 0; for (let i = 0; i < para; i++) pos += doc.child(i).nodeSize;
+        pos += Math.max(1, doc.child(para).nodeSize - 1);
+        try { cur.editor.view.dispatch(cur.editor.state.tr.setSelection(TextSelection.create(doc, pos))); cur.editor.view.focus(); } catch {}
+      }
+      scheduleAllPanel();
+    },
+  });
+  $("#allJump").value = ch;
+}
 function allJump(ch, cid, action) {
   const span = $("#allBody").querySelector(`span[data-comment-id="${cid}"]`);
   const sec = $("#allBody").querySelector(`section[data-id="${ch}"]`);
   let el = span; while (el && el.parentElement !== sec) el = el.parentElement;
-  allReturn = null;
-  pendingJump = { id: ch, para: +(el?.dataset.para || 0), comment: cid, action };
-  location.hash = "#/doc/" + ch;
+  activateChapter(ch, { para: +(el?.dataset.para || 0), comment: cid, action });
 }
 function allAddReply(ch, cid) {
   const ta = document.querySelector(`.a-reply[data-id="${cid}"]`);
@@ -1334,7 +1400,7 @@ function allSelInfo() {
   if (!sel || sel.isCollapsed || !sel.rangeCount) return null;
   const r = sel.getRangeAt(0);
   const body = $("#allBody");
-  if (!body.contains(r.startContainer)) return null;
+  if (!body.contains(r.startContainer) || $("#editor").contains(r.startContainer)) return null;
   let el = r.startContainer.nodeType === 3 ? r.startContainer.parentElement : r.startContainer;
   while (el && el.parentElement && !el.parentElement.classList?.contains("all-ch")) el = el.parentElement;
   if (!el?.parentElement) return null;
@@ -1352,8 +1418,8 @@ $("#allCmt").onmousedown = (e) => e.preventDefault();
 $("#allCmt").onclick = () => {
   const info = allSelInfo();
   if (!info) return;
-  pendingJump = { ...info, action: "comment" };
-  location.hash = "#/doc/" + info.id;
+  $("#allCmt").classList.add("hidden");
+  activateChapter(info.id, { ...info, action: "comment" });
 };
 $("#allLogBtn").onclick = () => {
   const done = [];
@@ -1384,13 +1450,12 @@ $("#allLogBtn").onclick = () => {
   });
 };
 $("#allBody").onclick = (e) => {
-  if (!getSelection().isCollapsed) return; // 드래그 중엔 이동하지 않음
+  if (!getSelection().isCollapsed) return; // 드래그 중엔 그대로
   const sec = e.target.closest("section.all-ch");
-  if (!sec) return;
+  if (!sec || sec.classList.contains("live") || e.target.closest("#editor")) return;
   let el = e.target; while (el && el.parentElement !== sec) el = el.parentElement;
   const cm = e.target.closest("span[data-comment-id]");
-  pendingJump = { id: sec.dataset.id, para: +(el?.dataset.para || 0), comment: cm?.dataset.commentId };
-  location.hash = "#/doc/" + sec.dataset.id;
+  activateChapter(sec.dataset.id, { para: +(el?.dataset.para || 0), comment: cm?.dataset.commentId });
 };
 
 /* ───────── 회차로 나누기 (긴 원고를 "제N화"마다 따로 문서로. 댓글·답글·완료 기록·책갈피도 같이 옮김) ───────── */

@@ -460,3 +460,13 @@ select option { background: #fff; color: #161616; }
 .all-cmt { position: fixed; left: 50%; bottom: 46px; transform: translateX(-50%); z-index: 45; box-shadow: 4px 4px 0 rgba(0,0,0,.15); }
 .ccard textarea.a-reply { width: 100%; min-height: 54px; resize: vertical; font-size: 13px; }
 .all-body span.flash-p { animation: bmflash 1.6s ease; }
+
+/* 2026-12-18 전체 보기 안에서 바로 고치기 */
+#allView .toolbar { margin: 0 12px; }
+.panel.in-all { overflow-y: auto; }
+.panel.in-all .comment-list { flex: none; overflow: visible; }
+.panel.in-all #commentList:has(.empty) { display: none; }
+#allOthersHead { border-top: 1px solid var(--line); }
+.all-ch.live { outline: 2px solid var(--ink); outline-offset: 10px; }
+.all-ch.live::before { content: "✏️ 지금 고치는 회차"; display: block; font-family: var(--mono); font-size: 11px; color: var(--muted); margin-bottom: 6px; }
+#allBody #editor .ProseMirror { min-height: auto; }
