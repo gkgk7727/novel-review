@@ -153,6 +153,7 @@ function renderHome() {
       <div class="doc-card glass ${d.hidden ? "is-hidden" : ""}" data-id="${d.id}">
         <div class="doc-icon">${d.type === "docx" ? "📘" : d.type === "md" ? "📝" : "📄"}</div>
         <div class="doc-meta"><div class="doc-name">${esc(d.title)}</div>
+        ${d.cOpen != null ? `<div class="doc-cnt"><span class="cnt-open" title="열린 댓글">💬<span class="cl"> 열린 댓글</span> ${d.cOpen}</span><span class="cnt-done" title="완료">✓<span class="cl"> 완료</span> ${d.cDone}</span></div>` : ""}
         <div class="doc-sub">${d.splitFrom ? `✂️ ${esc(d.splitFrom)}에서 나눔${d.appliedAt ? ` · 📥 원본에 반영 ${fmt(d.appliedAt)}` : ""}` : d.merged ? "🧩 회차를 합친 원본" : isOriginal(d) ? "📖 누르면 회차 내용이 실시간으로 반영된 전체 화면" : `${esc(d.createdBy)} · ${fmt(d.createdAt)}`}</div></div>
         ${d.hidden ? `<button class="btn ghost sm" data-act="unhide">다시 보이기</button>` : ""}
         ${isOriginal(d) && !d.hidden ? `<button class="btn primary sm" data-act="merge" title="회차들을 댓글·기록과 함께 한 문서로 합치기">🧩 한 문서로 합치기</button>` : ""}
@@ -161,9 +162,36 @@ function renderHome() {
         <button class="btn ghost sm" data-act="del">목록에서 삭제</button>
       </div>`).join("")
     : `<div class="empty">아직 올린 원고가 없어요. 위에서 파일을 올려 보세요.</div>`)
-    + (nHidden ? `<button id="toggleHidden" class="btn ghost sm hidden-toggle">${showHidden ? "숨긴 문서 감추기" : `숨긴 문서 ${nHidden}개 보기 (합치기 전 회차·옛 원본)`}</button>` : "");
+    + (setTimeout(fillCounts, 300), "") + (nHidden ? `<button id="toggleHidden" class="btn ghost sm hidden-toggle">${showHidden ? "숨긴 문서 감추기" : `숨긴 문서 ${nHidden}개 보기 (합치기 전 회차·옛 원본)`}</button>` : "");
 }
 let showHidden = false;
+// 목록에 보일 댓글 수 (열린 · 완료). 문서의 댓글이 바뀌면 목록 정보에 적어 둠
+function countComments(cm) {
+  let o = 0, r = 0;
+  cm.forEach((c) => { const st = c.get("status"); if (st === "open") o++; else if (st === "resolved") r++; });
+  return { cOpen: o, cDone: r };
+}
+function saveCounts(id, cm) {
+  if (!docsArr) return;
+  const { cOpen, cDone } = countComments(cm);
+  const i = docsArr.toArray().findIndex((d) => d.id === id);
+  if (i < 0) return;
+  const d = docsArr.get(i);
+  if (d.cOpen === cOpen && d.cDone === cDone) return;
+  indexDoc.transact(() => { docsArr.delete(i, 1); docsArr.insert(i, [{ ...d, cOpen, cDone }]); });
+}
+// 아직 숫자가 없는 문서는 하나씩 열어서 세어 둠 (처음 한 번)
+const countTried = new Set();
+let countBusy = false;
+async function fillCounts() {
+  if (countBusy || !docsArr || !me) return;
+  const todo = docsArr.toArray().find((d) => !d.hidden && d.cOpen == null && !countTried.has(d.id));
+  if (!todo) return;
+  countBusy = true; countTried.add(todo.id);
+  try { const { yd, pv } = await loadYDoc(todo.id); saveCounts(todo.id, yd.getMap("comments")); pv.destroy(); yd.destroy(); } catch {}
+  countBusy = false;
+  setTimeout(fillCounts, 200);
+}
 $("#docList").onclick = async (e) => {
   if (e.target.id === "toggleHidden") { showHidden = !showHidden; return renderHome(); }
   const card = e.target.closest(".doc-card");
@@ -319,6 +347,7 @@ function openDoc(id) {
   });
   provider.awareness.on("change", renderPresence);
   comments.observeDeep(renderComments);
+  comments.observeDeep(() => { clearTimeout(openDoc._c); openDoc._c = setTimeout(() => saveCounts(id, comments), 1500); });
   editor.on("transaction", updateToolbar);
   // 긴 원고에서 글자 칠 때마다 전체를 다시 세지 않도록, 손을 멈춘 뒤에 한 번만 계산
   editor.on("update", () => { clearTimeout(openDoc._s); openDoc._s = setTimeout(updateStats, 1200); clearTimeout(openDoc._t); openDoc._t = setTimeout(renderComments, 1500); });

@@ -464,3 +464,12 @@ select option { background: #fff; color: #161616; }
 /* 2026-12-18 한 문서로 합치기 · 숨긴 문서 */
 .doc-card.is-hidden { opacity: .55; }
 .hidden-toggle { align-self: center; margin-top: 6px; }
+
+/* 2026-12-19 목록에 댓글 수 */
+.doc-cnt .cnt-open, .doc-cnt .cnt-done { font-family: var(--mono, ui-monospace, monospace); font-size: 12px; padding: 1px 6px; margin-right: 6px; border: 1px solid var(--ink); white-space: nowrap; }
+.doc-cnt .cnt-open { background: #fff3a8; }
+.doc-cnt .cnt-done { background: #fff; }
+.doc-meta { min-width: 0; }
+.doc-cnt { display: flex; flex-wrap: wrap; gap: 4px 6px; margin: 3px 0 2px; }
+.doc-cnt > span { margin: 0; }
+@media (max-width: 600px) { .doc-cnt .cl { display: none; } }
